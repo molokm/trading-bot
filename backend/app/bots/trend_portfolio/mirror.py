@@ -431,6 +431,10 @@ class LiveMirror(ShadowMirror):
         self.last_live_error = ""
 
     # ── guards ───────────────────────────────────────────────────────────
+    async def refresh(self) -> None:
+        """Re-read the DB arm flag now (status calls between cycles)."""
+        self.live_enabled = await self._flag_enabled()
+
     async def _flag_enabled(self) -> bool:
         if self.db is None:
             return False

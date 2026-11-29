@@ -37,12 +37,24 @@ class BacktestRequest(BaseModel):
     bars: int = 300
 
 
+async def _refresh_mirror(runner) -> None:
+    """Read the LIVE arm flag before rendering status (one cheap DB read)."""
+    refresh = getattr(getattr(runner, "mirror", None), "refresh", None)
+    if refresh is None:
+        return
+    try:
+        await refresh()
+    except Exception:
+        log.warning("trend mirror flag refresh failed", exc_info=True)
+
+
 @router.get("/api/trend/status")
 @policy(ADMIN)
 async def trend_status():
     runner = get_runner()
     if runner is None:
         return {"enabled": False, "reason": "config rejected"}
+    await _refresh_mirror(runner)
     return runner.status()
 
 
@@ -82,6 +94,7 @@ async def trend_mirror_status():
     runner = get_runner()
     if runner is None:
         return {"enabled": False, "reason": "config rejected"}
+    await _refresh_mirror(runner)
     return runner.mirror.status()
 
 

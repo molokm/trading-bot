@@ -1,7 +1,7 @@
 import React, { useState, useEffect, useCallback, useMemo, useRef } from 'react'
 import { Brain, Play, Square, Edit3, TrendingUp, Zap, Clock, RotateCcw,
   ShieldCheck, BadgeCheck, CheckCircle2, Award, FlaskConical, Bot,
-  Link, Unlink, AlertTriangle, Wifi, WifiOff, Target
+  Link, Unlink, AlertTriangle, Wifi, WifiOff, Target, ShieldAlert
 } from 'lucide-react'
 import { api } from '../services/api'
 import { Tip, StatusBadge, ConfirmDialog, Loader } from '../components/ui'
@@ -574,7 +574,7 @@ function KV({ label, value, tone = 'default' }) {
 }
 
 /** Paper daily trend book (ADMIN). Read-only module — no start/stop here. */
-function TrendPortfolioCard({ status, positions = [], trades = [], onRunCycle, loading, isGuest, t }) {
+function TrendPortfolioCard({ status, positions = [], trades = [], onRunCycle, onMirrorArm, onMirrorDisarm, mirrorBusy, loading, isGuest, t }) {
   if (!status) return null
   const configRejected = !!status.reason
   const enabled = status.enabled !== false && !configRejected
@@ -708,7 +708,29 @@ function TrendPortfolioCard({ status, positions = [], trades = [], onRunCycle, l
               <div className="text-[0.6rem] mono text-[var(--txt-muted)]">
                 монеты: {(status.mirror.coins || []).join(', ') || '—'} · ордеров сегодня{' '}
                 {status.mirror.orders_today ?? 0}/{status.mirror.daily_cap ?? 0}
-                {status.mirror.client_ready ? '' : ' · клиент не готов'}
+                {status.mirror.client_ready ? ' · клиент готов' : ' · клиент ещё не проверялся'}
+              </div>
+            )}
+            {status.mirror.mode === 'live' && !isGuest && (
+              <div className="pt-0.5">
+                {status.mirror.live_enabled ? (
+                  <button
+                    className="btn btn-ghost btn-sm w-full text-[var(--loss)]"
+                    onClick={onMirrorDisarm}
+                    disabled={mirrorBusy}
+                  >
+                    {mirrorBusy ? <Loader /> : <><ShieldCheck size={11} /> Снять арминг live</>}
+                  </button>
+                ) : (
+                  <button
+                    className="btn btn-ghost btn-sm w-full text-[var(--loss)]"
+                    onClick={onMirrorArm}
+                    disabled={mirrorBusy}
+                    title={status.mirror.client_ready ? 'Отправит реальные ордера после подтверждения' : 'LIVE-клиент ещё не проверялся — арминг это не блокирует, входы без клиента отклоняются'}
+                  >
+                    {mirrorBusy ? <Loader /> : <><ShieldAlert size={11} /> Армировать live</>}
+                  </button>
+                )}
               </div>
             )}
             {status.mirror.orders?.[0] && (
@@ -1086,6 +1108,8 @@ export default function BotsPage({ connected, isGuest, isAdmin }) {
   const [trendPositions, setTrendPositions] = useState([])
   const [trendTrades, setTrendTrades] = useState([])
   const [trendLoading, setTrendLoading] = useState(false)
+  const [trendMirrorBusy, setTrendMirrorBusy] = useState(false)
+  const [confirmMirrorArm, setConfirmMirrorArm] = useState(false)
   const [coreStatus, setCoreStatus] = useState(null)
   const [corePositions, setCorePositions] = useState([])
   const [coreTrades, setCoreTrades] = useState([])
@@ -1128,6 +1152,17 @@ export default function BotsPage({ connected, isGuest, isAdmin }) {
       await refreshStatus()
     } catch (e) { alert(e?.message || String(e)) }
     setTrendLoading(false)
+  }
+
+  const trendMirrorToggle = async (enable) => {
+    setTrendMirrorBusy(true)
+    try {
+      const r = enable ? await api.trendMirrorEnable() : await api.trendMirrorDisable()
+      if (r && r.ok === false) alert(r.reason || 'не удалось изменить арминг зеркала')
+      await refreshStatus()
+    } catch (e) { alert(e?.message || String(e)) }
+    setTrendMirrorBusy(false)
+    setConfirmMirrorArm(false)
   }
 
   const coreCycle = async () => {
@@ -1316,6 +1351,9 @@ const aiRunning = !!aiStatus?.running
             positions={trendPositions}
             trades={trendTrades}
             onRunCycle={trendCycle}
+            onMirrorArm={() => setConfirmMirrorArm(true)}
+            onMirrorDisarm={() => trendMirrorToggle(false)}
+            mirrorBusy={trendMirrorBusy}
             loading={trendLoading}
             isGuest={isGuest}
             t={t}
@@ -1348,6 +1386,16 @@ const aiRunning = !!aiStatus?.running
         text={t('bots.stop_all_desc')}
         danger
         confirmText={t('bots.stop_all_btn')}
+      />
+
+      <ConfirmDialog
+        open={confirmMirrorArm}
+        onClose={() => setConfirmMirrorArm(false)}
+        onConfirm={() => trendMirrorToggle(true)}
+        title="Армировать trend-зеркало?"
+        text={`После подтверждения бот начнёт отправлять РЕАЛЬНЫЕ market-ордера на OKX по монетам ${(trendStatus?.mirror?.coins || []).join(', ') || '—'}. Каждый вход ограничен $${Number(trendStatus?.mirror?.max_notional || 0).toFixed(0)}, всего не более $${Number(trendStatus?.mirror?.max_total_notional || 0).toFixed(0)}, и страхуется reduce-only стопом. Снять арминг можно той же кнопкой.`}
+        danger
+        confirmText="Армировать live"
       />
     </div>
   )

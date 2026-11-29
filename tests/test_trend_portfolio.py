@@ -1129,6 +1129,15 @@ def test_live_mirror_refuses_a_demo_client(monkeypatch):
     assert m.skipped[-1]["reason"] == "no_live_client"
 
 
+def test_live_mirror_status_reflects_the_flag_without_events():
+    m, _ = _live(flag="1")
+    asyncio.run(m.refresh())
+    assert m.status()["live_enabled"] is True
+    asyncio.run(m.db.set_setting("trend_mirror_live_enabled", "0"))
+    asyncio.run(m.refresh())
+    assert m.status()["live_enabled"] is False
+
+
 def test_live_mirror_opens_with_a_stop_and_claims_the_position(monkeypatch):
     claimed = {}
 

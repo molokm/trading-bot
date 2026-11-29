@@ -314,6 +314,8 @@ export const api = {
   trendPositions: () => request('/trend/positions'),
   trendTrades: (limit = 50) => request(`/trend/trades?limit=${limit}`),
   trendCycle: () => request('/trend/cycle', { method: 'POST' }),
+  trendMirrorEnable: () => request('/trend/mirror/enable', { method: 'POST' }),
+  trendMirrorDisable: () => request('/trend/mirror/disable', { method: 'POST' }),
   trendBacktest: (body) =>
     request('/trend/backtest', { method: 'POST', body: JSON.stringify(body || {}) }),
 
