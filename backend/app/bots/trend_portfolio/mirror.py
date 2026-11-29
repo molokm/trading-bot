@@ -261,10 +261,17 @@ class ShadowMirror:
                     if plan is None:
                         continue
                     order, pos = plan
+                    # Log the attempt BEFORE execution: a real order may have
+                    # reached the exchange even when the flow fails later
+                    # (unfilled, stop rejected), and it must stay visible and
+                    # count against the daily cap.
+                    self.orders.append(order)
                     ok, reason = await self._commit_open(order, pos)
                     if not ok:
+                        order["failed"] = reason or "execution_failed"
                         self._skip(ev, reason or "execution_failed")
                         continue
+                    planned.append(order)
                     self.positions[order["coin"]] = pos
                     self.opens += 1
                 elif kind == "close":
@@ -272,10 +279,13 @@ class ShadowMirror:
                     if plan is None:
                         continue
                     order, pos = plan
+                    self.orders.append(order)
                     ok, reason = await self._commit_close(order, pos)
                     if not ok:
+                        order["failed"] = reason or "execution_failed"
                         self._skip(ev, reason or "execution_failed")
                         continue
+                    planned.append(order)
                     self.positions.pop(order["coin"], None)
                     self.closes += 1
                 else:
@@ -284,8 +294,6 @@ class ShadowMirror:
                 self.last_error = f"{type(exc).__name__}: {exc}"
                 log.warning("trend mirror event failed: %s", self.last_error)
                 continue
-            self.orders.append(order)
-            planned.append(order)
         if len(self.orders) > MAX_ORDERS_KEPT:
             self.orders = self.orders[-MAX_ORDERS_KEPT:]
         if len(self.skipped) > MAX_SKIPPED_KEPT:
@@ -450,16 +458,17 @@ class LiveMirror(ShadowMirror):
         self.client_ready = True
         return lc
 
-    def _orders_on(self, ts: int) -> int:
+    def _orders_on(self, ts: int, exclude: Optional[dict] = None) -> int:
         """Orders planned for the UTC day of ``ts`` (cap is per event day)."""
         day = time.strftime("%y%m%d", time.gmtime((int(ts) or 0) / 1000))
         return sum(
             1 for o in self.orders
-            if o.get("kind") in ("open", "close")
+            if o is not exclude
+            and o.get("kind") in ("open", "close")
             and time.strftime("%y%m%d", time.gmtime(int(o.get("ts") or 0) / 1000)) == day
         )
 
-    async def _gate(self, ts: int = 0) -> Tuple[bool, str]:
+    async def _gate(self, ts: int = 0, exclude: Optional[dict] = None) -> Tuple[bool, str]:
         self.live_enabled = await self._flag_enabled()
         if not self.live_enabled:
             return False, "live_disabled"
@@ -469,13 +478,13 @@ class LiveMirror(ShadowMirror):
             return False, "no_notional_cap"
         if self.daily_cap <= 0:
             return False, "no_daily_cap"
-        if self._orders_on(ts) >= self.daily_cap:
+        if self._orders_on(ts, exclude=exclude) >= self.daily_cap:
             return False, "daily_cap"
         return True, ""
 
     # ── execution ────────────────────────────────────────────────────────
     async def _commit_open(self, order: dict, pos: dict) -> Tuple[bool, str]:
-        ok, reason = await self._gate(int(order.get("ts") or 0))
+        ok, reason = await self._gate(int(order.get("ts") or 0), exclude=order)
         if not ok:
             return False, reason
         coin = str(order.get("coin") or "")

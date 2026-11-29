@@ -1163,6 +1163,8 @@ def test_live_mirror_undoes_the_entry_when_the_stop_fails(monkeypatch):
     assert len(lc.orders) == 2
     assert lc.orders[0]["side"] == "buy"
     assert lc.orders[1]["side"] == "sell" and lc.orders[1]["pos_side"] == "long"
+    # The attempt stays in the journal (it did reach the exchange) and is marked.
+    assert len(m.orders) == 1 and m.orders[0]["failed"] == "stop_rejected"
 
 
 def test_live_mirror_closes_and_cancels_the_stop(monkeypatch):
@@ -1188,6 +1190,17 @@ def test_live_mirror_enforces_the_daily_order_cap(monkeypatch):
     asyncio.run(m.on_events([{**_OPEN_EV, "ts": TS0 + 1000}], _MirrorBook()))
     assert len([o for o in lc.orders if o["side"] == "buy"]) == 1
     assert m.skipped[-1]["reason"] == "daily_cap"
+
+
+def test_live_mirror_counts_failed_attempts_against_the_daily_cap(monkeypatch):
+    _no_claim(monkeypatch)
+    m, lc = _live(daily_cap=1)
+    lc.fail_stop = True
+    assert asyncio.run(m.on_events([_OPEN_EV], _MirrorBook())) == []
+    m.positions.pop("AAA", None)
+    assert asyncio.run(m.on_events([{**_OPEN_EV, "ts": TS0 + 1000}], _MirrorBook())) == []
+    assert m.skipped[-1]["reason"] == "daily_cap"
+    assert len([o for o in lc.orders if o["side"] == "buy"]) == 1
 
 
 def test_live_mirror_total_notional_cap(monkeypatch):
