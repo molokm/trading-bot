@@ -80,9 +80,10 @@ services:
         value: "0.32"
       # Stop-aware mirror.  "shadow" only plans orders; "live" can send them,
       # but only when ALL rails below are set AND the DB flag is armed from the
-      # dashboard (POST /api/trend/mirror/enable).  Micro-live: BTC only, $50
-      # per order, $50 total, 5 orders per UTC day.  Equity is the mirror
-      # account: the order is scaled by equity/book.capital.
+      # dashboard (POST /api/trend/mirror/enable).  Micro-live stage: 10 liquid
+      # coins from the validated universe, $50 per order, $250 total (5 slots
+      # for a $200-500 LIVE account), 10 opens per UTC day.  Equity is the
+      # mirror account: the order is scaled by equity/book.capital.
       - key: TREND_MIRROR_MODE
         value: "live"
       - key: TREND_MIRROR_EQUITY
@@ -90,11 +91,11 @@ services:
       - key: TREND_MIRROR_MAX_NOTIONAL
         value: "50"
       - key: TREND_MIRROR_MAX_TOTAL
-        value: "50"
+        value: "250"
       - key: TREND_MIRROR_DAILY_CAP
-        value: "5"
+        value: "10"
       - key: TREND_MIRROR_COINS
-        value: "BTC"
+        value: "BTC,ETH,SOL,BNB,XRP,DOGE,NEAR,INJ,SUI,PEPE"
       # Venue for the daily bars.  Measured from Render on 2026-11-22:
       # api.binance.com answers 451 and OKX rate-limits the shared IP after
       # ~26 of 45 coins, so the runner reads the public Binance mirror

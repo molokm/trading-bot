@@ -116,9 +116,10 @@ notional, `clOrdId` с префиксом `trd`.
 2. **LIVE-ключи**: владелец подключает ключ Read+Trade (без Withdrawal)
    через UI → `/api/live/connect`; капитал ограничивается equity.
 3. **Микро-live**: в Render задать `TREND_MIRROR_MODE=live`,
-   `TREND_MIRROR_COINS=BTC`, `TREND_MIRROR_MAX_NOTIONAL=50`,
-   `TREND_MIRROR_MAX_TOTAL=50`, `TREND_MIRROR_DAILY_CAP=5`; затем
-   `POST /api/trend/mirror/enable`.
+   `TREND_MIRROR_COINS=BTC,ETH,SOL,BNB,XRP,DOGE,NEAR,INJ,SUI,PEPE`,
+   `TREND_MIRROR_MAX_NOTIONAL=50`, `TREND_MIRROR_MAX_TOTAL=250`,
+   `TREND_MIRROR_DAILY_CAP=10`; затем армировать кнопкой в карточке
+   (`POST /api/trend/mirror/enable`).
 4. **Проверка цикла**: дождаться входа → убедиться, что на бирже висит
    reduce-only стоп → дать стопу сработать или закрыть по сигналу →
    проверить, что журнал и позиция на бирже пусты.
