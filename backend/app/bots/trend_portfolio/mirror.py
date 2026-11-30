@@ -565,6 +565,9 @@ class LiveMirror(ShadowMirror):
     # ── maintenance ──────────────────────────────────────────────────────
     async def maintain(self, book) -> None:
         """Reconcile the ledger with the exchange and trail the stop daily."""
+        # Re-read the arm flag every cycle so /api/health and the dashboard
+        # never show a stale "not armed" after a restart.
+        await self.refresh()
         if not self.positions:
             return
         lc = await self._client()
