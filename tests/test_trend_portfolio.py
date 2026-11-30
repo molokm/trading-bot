@@ -1159,6 +1159,11 @@ def test_live_mirror_opens_with_a_stop_and_claims_the_position(monkeypatch):
     assert m.positions["AAA"]["entry"] == pytest.approx(100.0)
     assert claimed["bot_id"] == "trend_live"
     assert claimed["inst"] == "AAA-USDT-SWAP"
+    # Read-only detail for the dashboard card.
+    st = m.status()
+    assert st["open_positions"] == 1
+    assert st["positions"][0]["coin"] == "AAA"
+    assert st["positions"][0]["stop"] == pytest.approx(80.0)
 
 
 def test_live_mirror_undoes_the_entry_when_the_stop_fails(monkeypatch):

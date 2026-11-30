@@ -439,6 +439,21 @@ class TrendPaperRunner:
     # ── reporting ────────────────────────────────────────────────────────
     def status(self) -> dict:
         st = self.book.stats()
+        mirror_st = self.mirror.status()
+        # Attach the book's latest close as a mark so the dashboard can show
+        # live-mirror uPnL without an extra exchange call.
+        marks = {
+            coin: (s.closes[-1] if s.closes else None)
+            for coin, s in self.book.sleeves.items()
+        }
+        for pos in mirror_st.get("positions") or []:
+            mark = marks.get(pos.get("coin"))
+            entry = float(pos.get("entry") or 0)
+            notional = float(pos.get("notional") or 0)
+            if mark and entry:
+                pos["mark"] = round(mark, 8)
+                pos["unrealized_pct"] = round((mark / entry - 1) * 100, 2)
+                pos["unrealized"] = round(notional * (mark / entry - 1), 4)
         return {
             "enabled": self.cfg.enabled,
             "paper_only": self.cfg.paper_only,
@@ -471,7 +486,7 @@ class TrendPaperRunner:
             "regime_symbol": self.cfg.regime_symbol,
             "regime_ma": self.cfg.regime_ma,
             "universe_size": len(self.cfg.universe),
-            "mirror": self.mirror.status(),
+            "mirror": mirror_st,
             **st,
         }
 

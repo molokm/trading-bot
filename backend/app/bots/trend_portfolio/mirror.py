@@ -390,6 +390,14 @@ class ShadowMirror:
     # ── reporting ────────────────────────────────────────────────────────
     def status(self) -> dict:
         open_notional = sum(float(p.get("notional") or 0) for p in self.positions.values())
+        # Read-only detail for the dashboard.  The runner joins the book's
+        # current mark by coin, so the UI can show entry/stop/uPnL without
+        # touching the exchange.
+        positions = [
+            {**pos, "coin": str(coin)}
+            for coin, pos in self.positions.items()
+            if isinstance(pos, dict)
+        ]
         return {
             "mode": self.mode,
             "equity": round(self.equity, 2),
@@ -400,6 +408,7 @@ class ShadowMirror:
             "skips": self.skips,
             "open_positions": len(self.positions),
             "open_notional": round(open_notional, 2),
+            "positions": positions,
             # How many coins of the book have an OKX USDT swap at all.
             "universe": len(self._universe),
             "instruments": len(self._universe & set(self.specs)) if self._universe else 0,

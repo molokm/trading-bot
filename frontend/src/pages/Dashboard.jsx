@@ -380,22 +380,56 @@ export default function Dashboard({ health, connected, isGuest, isAdmin }) {
   const unrealizedPnl = positions.length > 0
     ? unrealizedFromPositions
     : (pnl?.unrealized || 0)
-  // DEMO positions from the exchange (paper account) - the AI memory feed is gone.
+  // DEMO positions from the exchange (paper account).  In live view the same
+  // rows arrive through /api/live/status, so we skip them here to avoid dupes.
   const demoPositions = useMemo(() => {
+    if (!demoMode) return []
     const result = []
     const keys = new Set()
     for (const p of (positions || [])) {
-      const mode = String(p.account_mode || 'demo').toLowerCase()
-      // When API is in live-view, positions may be live - skip them here
-      if (mode === 'live') continue
       const key = `${p.instId || ''}|${(p.posSide || 'long').toLowerCase()}`
       if (keys.has(key)) continue
       keys.add(key)
       result.push({ ...p, account_mode: 'demo', bot: p.bot || 'Daily Trend' })
     }
     return result
-  }, [positions])
+  }, [positions, demoMode])
 
+  // Live-mirror detail from the trend book: stop, notional and entry time.
+  const trendMirrorByCoin = useMemo(() => {
+    const m = {}
+    for (const p of (trendStatus?.mirror?.positions || [])) {
+      const coin = String(p.coin || p.inst_id || '').replace('-USDT-SWAP', '').toUpperCase()
+      if (coin) m[coin] = p
+    }
+    return m
+  }, [trendStatus?.mirror?.positions])
+
+  // Paper positions of the trend book (off-exchange, read-only).
+  const paperPositions = useMemo(() => {
+    return (trendStatus?.open_positions || []).map((p) => {
+      const coin = String(p.coin || '').toUpperCase()
+      const isShort = p.side === -1 || p.side === 'short'
+      return {
+        instId: `${coin}-USDT-SWAP`,
+        coin,
+        posSide: isShort ? 'short' : 'long',
+        pos: String(p.qty ?? ''),
+        avgPx: String(p.entry ?? ''),
+        markPx: String(p.mark ?? ''),
+        upl: p.unrealized ?? '',
+        uplRatio: p.unrealized_pct != null ? Number(p.unrealized_pct) / 100 : '',
+        notional: Number(p.notional || 0),
+        stop: p.stop,
+        entry_ts: p.entry_ts,
+        account_mode: 'paper',
+        bot: 'Daily Trend',
+        readonly: true,
+      }
+    })
+  }, [trendStatus?.open_positions])
+
+  // Real positions on the LIVE account (the trend mirror executes here).
   const mirrorPositions = useMemo(() => {
     const result = []
     const keys = new Set()
@@ -409,8 +443,10 @@ export default function Dashboard({ health, connected, isGuest, isAdmin }) {
       const key = `${instId}|${side}`
       if (keys.has(key)) continue
       keys.add(key)
+      const tm = trendMirrorByCoin[coin]
       result.push({
         instId,
+        coin,
         posSide: side,
         pos: String(sz || lp.size || 0),
         avgPx: String(lp.entry_price || 0),
@@ -418,18 +454,22 @@ export default function Dashboard({ health, connected, isGuest, isAdmin }) {
         upl: lp.upl ?? lp.unrealized_pnl ?? '',
         uplRatio: lp.upl_ratio ?? '',
         lever: lp.leverage ? String(lp.leverage) : '',
+        notional: Number(tm?.notional || 0),
+        stop: tm?.stop,
+        entry_ts: tm?.ts,
+        trend_live: !!tm,
         account_mode: 'live',
-        bot: lp.bot || 'Daily Trend',
-        coin,
+        bot: tm ? 'Daily Trend' : (lp.bot || 'LIVE'),
+        readonly: true,
       })
     }
     return result
-  }, [liveStatus?.open_positions])
+  }, [liveStatus?.open_positions, trendMirrorByCoin])
 
-  // One list for the single «Открытые позиции» panel - DEMO + MIRROR with badges
+  // One list for the single «Открытые позиции» panel: PAPER + LIVE + DEMO.
   const displayPositions = useMemo(
-    () => [...demoPositions, ...mirrorPositions],
-    [demoPositions, mirrorPositions]
+    () => [...paperPositions, ...mirrorPositions, ...demoPositions],
+    [paperPositions, mirrorPositions, demoPositions]
   )
   const pnlTz = pnl?.pnl_tz || pnl?.timezone || 'Europe/Moscow'
   // ── Single source: /api/pnl (pnl_engine, epoch 2026-09-01) ──
@@ -490,7 +530,9 @@ export default function Dashboard({ health, connected, isGuest, isAdmin }) {
   }, [allTrades])
 
   // Exchange positions that no live-mirror trade owns (manual or lost claim).
+  // Only meaningful in live view: in demo view the list is a different account.
   const orphanPositions = useMemo(() => {
+    if (demoMode) return []
     const managed = new Set()
     for (const p of (liveStatus?.open_positions || [])) {
       const inst = p.inst_id || p.instId || (p.coin ? `${String(p.coin).toUpperCase()}-USDT-SWAP` : '')
@@ -509,7 +551,7 @@ export default function Dashboard({ health, connected, isGuest, isAdmin }) {
       return !managed.has(`${inst}|${side}`)
         && !managed.has(`${String(inst).replace('-USDT-SWAP', '')}|${side}`)
     })
-  }, [positions, liveStatus?.open_positions])
+  }, [positions, liveStatus?.open_positions, demoMode])
 
 
   // Sparkline data for golden-zone MetricCards (stable random 10-point trends)
@@ -643,6 +685,21 @@ export default function Dashboard({ health, connected, isGuest, isAdmin }) {
 
   const fmt = (v, d = 2) => v != null ? v.toFixed(d) : '---'
   const fmtTime = (ts) => fmtTs(ts, locale)
+  const ageLabel = (ts) => {
+    if (ts == null || ts === '') return null
+    let ms
+    if (typeof ts === 'number') ms = ts < 1e12 ? ts * 1000 : ts
+    else if (/^\d+$/.test(String(ts))) ms = Number(ts) < 1e12 ? Number(ts) * 1000 : Number(ts)
+    else ms = Date.parse(ts)
+    if (!Number.isFinite(ms)) return null
+    const diff = Date.now() - ms
+    if (diff < 0) return null
+    const days = Math.floor(diff / 86400000)
+    if (days >= 1) return `${days} дн`
+    const hours = Math.floor(diff / 3600000)
+    if (hours >= 1) return `${hours} ч`
+    return `${Math.max(1, Math.floor(diff / 60000))} мин`
+  }
 
   return (
     <div className="dash-root h-full flex flex-col p-4 gap-3 overflow-hidden">
@@ -836,7 +893,7 @@ export default function Dashboard({ health, connected, isGuest, isAdmin }) {
         <MetricCard
           className="metric-hide-mobile max-md:hidden"
           label={t('dash.positions_count')}
-          value={<AnimatedValue>{positions.length}</AnimatedValue>}
+          value={<AnimatedValue>{displayPositions.length}</AnimatedValue>}
           mono
           tip={t('dash.positions_count_tip')}
           sparkData={sparkData[5]}
@@ -849,14 +906,15 @@ export default function Dashboard({ health, connected, isGuest, isAdmin }) {
         {/* === LEFT - Positions + Trades === */}
         <div className="dash-left flex flex-col gap-3 min-h-0 overflow-hidden">
 
-          {/* Open Positions - DEMO + LIVE in one panel */}
+          {/* Open Positions - PAPER + LIVE + DEMO in one panel */}
           <div className="dash-positions dash-panel panel flex-1 flex flex-col min-h-0">
             <div className="panel-header">
               <Zap size={13} className="text-[var(--profit)]" />
               <span>{t('dash.open_positions')}</span>
               <span className="ml-auto flex items-center gap-2 text-[var(--txt-muted)] mono text-2xs">
-                <span className="text-[var(--txt-secondary)]">DEMO {demoPositions.length}</span>
-                <span className="text-[var(--profit)]">LIVE {mirrorPositions.length}</span>
+                <span className="text-amber-400" title="Бумажная книга тренда — вне биржи">PAPER {paperPositions.length}</span>
+                <span className="text-[var(--profit)]" title="Реальные позиции зеркала на OKX">LIVE {mirrorPositions.length}</span>
+                <span className="text-[var(--txt-secondary)]" title="Демо-счёт биржи">DEMO {demoPositions.length}</span>
               </span>
             </div>
             <div className="flex items-center gap-1 px-2 pt-1 pb-0">
@@ -869,15 +927,6 @@ export default function Dashboard({ health, connected, isGuest, isAdmin }) {
                   {closingAll === 'demo' ? '...' : 'Закрыть все DEMO'}
                 </button>
               )}
-              {mirrorPositions.length > 0 && (
-                <button
-                  onClick={() => handleCloseAll('live')}
-                  disabled={closingAll === 'live'}
-                  className="text-[0.6rem] px-2 py-0.5 rounded bg-[var(--loss-dim)] text-[var(--loss)] hover:bg-[var(--loss)]/20 transition disabled:opacity-50"
-                >
-                  {closingAll === 'live' ? '...' : 'Закрыть все LIVE'}
-                </button>
-              )}
             </div>
             <div className="flex-1 overflow-auto p-2 space-y-2">
               {loading ? (
@@ -887,8 +936,10 @@ export default function Dashboard({ health, connected, isGuest, isAdmin }) {
               ) : (
                 displayPositions.map((p, i) => {
                   const upl = parseFloat(p.upl || 0)
+                  const hasUpl = p.upl !== '' && p.upl != null && Number.isFinite(upl)
                   const roe = parseFloat(p.uplRatio || 0) * 100
-                  const mode = String(p.account_mode || 'demo').toLowerCase() === 'live' ? 'live' : 'demo'
+                  const rawMode = String(p.account_mode || 'demo').toLowerCase()
+                  const mode = rawMode === 'paper' || rawMode === 'live' ? rawMode : 'demo'
                   const posId = `${p.instId}_${p.posSide}_${mode}`
                   const side = (p.posSide || 'long').toLowerCase()
                   const isLong = side !== 'short'
@@ -897,6 +948,12 @@ export default function Dashboard({ health, connected, isGuest, isAdmin }) {
                   const entry = parseFloat(p.avgPx || 0)
                   const mark = parseFloat(p.markPx || 0)
                   const size = parseFloat(p.pos || 0)
+                  const notional = Number(p.notional || 0)
+                  const stop = parseFloat(p.stop || 0)
+                  const age = ageLabel(p.entry_ts)
+                  const sizeStr = size
+                    ? (size >= 1 ? size.toLocaleString(undefined, { maximumFractionDigits: 3 }) : size.toPrecision(4))
+                    : '-'
                   return (
                     <div
                       key={posId || i}
@@ -909,34 +966,52 @@ export default function Dashboard({ health, connected, isGuest, isAdmin }) {
                           <span className={`badge ${isLong ? 'badge-long' : 'badge-short'}`}>
                             {isLong ? 'LONG' : 'SHORT'}{lever ? ` · ${lever}` : ''}
                           </span>
-                          {mode === 'live' ? (
+                          {mode === 'paper' ? (
+                            <span className="badge bg-amber-500/15 text-amber-400">PAPER</span>
+                          ) : mode === 'live' ? (
                             <span className="badge badge-live">LIVE</span>
                           ) : (
                             <span className="badge badge-demo">DEMO</span>
                           )}
+                          {mode === 'live' && p.trend_live && (
+                            <span className="badge badge-ai">TREND</span>
+                          )}
                         </div>
                         <div className={`text-right mono font-bold text-sm ${upl >= 0 ? 'text-[var(--profit)]' : 'text-[var(--loss)]'}`}>
-                          {upl >= 0 ? '+' : ''}{upl.toFixed(2)}
-                          <div className={`text-2xs font-medium ${roe >= 0 ? 'text-[var(--profit)]' : 'text-[var(--loss)]'}`}>
-                            {roe >= 0 ? '+' : ''}{roe.toFixed(2)}%
-                          </div>
+                          {hasUpl ? `${upl >= 0 ? '+' : ''}${upl.toFixed(2)}` : '—'}
+                          {hasUpl && (
+                            <div className={`text-2xs font-medium ${roe >= 0 ? 'text-[var(--profit)]' : 'text-[var(--loss)]'}`}>
+                              {roe >= 0 ? '+' : ''}{roe.toFixed(2)}%
+                            </div>
+                          )}
                         </div>
                       </div>
                       <div className="mt-1.5 flex flex-wrap items-center gap-x-3 gap-y-1 text-2xs text-[var(--txt-muted)] mono">
-                        <span>Размер <span className="text-[var(--txt)]">{size ? size.toFixed(3) : '-'}</span></span>
-                        <span>Вход <span className="text-[var(--txt)]">{entry ? `$${entry.toLocaleString(undefined, { maximumFractionDigits: 2 })}` : '-'}</span></span>
-                        <span>Марка <span className="text-[var(--txt)]">{mark ? `$${mark.toLocaleString(undefined, { maximumFractionDigits: 2 })}` : '-'}</span></span>
-                        {!isGuest && (
+                        <span>Размер <span className="text-[var(--txt)]">{sizeStr}</span></span>
+                        {notional > 0 && (
+                          <span>Объём <span className="text-[var(--txt)]">${notional.toLocaleString(undefined, { maximumFractionDigits: 0 })}</span></span>
+                        )}
+                        <span>Вход <span className="text-[var(--txt)]">{entry ? `$${entry.toLocaleString(undefined, { maximumFractionDigits: 4 })}` : '-'}</span></span>
+                        <span>Марка <span className="text-[var(--txt)]">{mark ? `$${mark.toLocaleString(undefined, { maximumFractionDigits: 4 })}` : '-'}</span></span>
+                        {stop > 0 && (
+                          <span>Стоп <span className="text-[var(--loss)]">${stop.toLocaleString(undefined, { maximumFractionDigits: 4 })}</span></span>
+                        )}
+                        {age && <span className="text-[var(--txt-muted)]">{age}</span>}
+                        {mode === 'demo' && !isGuest ? (
                           <button
                             type="button"
                             className="ml-auto btn btn-danger btn-sm !py-0.5 !px-2 inline-flex items-center gap-1"
                             onClick={() => handleClosePosition(p)}
                             disabled={closing === posId}
-                            title={mode === 'live' ? 'Закрыть LIVE' : (t('dash.close') || 'Закрыть')}
+                            title={t('dash.close') || 'Закрыть'}
                           >
                             {closing === posId ? <Loader /> : <XCircle size={11} />}
-                            {mode === 'live' ? 'Закрыть LIVE' : (t('dash.close') || 'Закрыть')}
+                            {t('dash.close') || 'Закрыть'}
                           </button>
+                        ) : (
+                          <span className="ml-auto text-[0.6rem] text-[var(--txt-muted)]" title="LIVE и бумажные позиции закрывает только бот.">
+                            только чтение
+                          </span>
                         )}
                       </div>
                     </div>
