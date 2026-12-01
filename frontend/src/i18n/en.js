@@ -54,30 +54,13 @@ const en = {
   'login.https_note': 'All data is transmitted over HTTPS',
 
   // ── Dashboard ──
-  'dash.balance': 'Balance',
-  'dash.balance_tip': 'Total portfolio value at market prices',
-  'dash.unrealized': 'Unrealized PnL',
-  'dash.unrealized_tip': 'Unrealized profit/loss on open positions',
-  'dash.pnl_day': 'PnL Today',
-  'dash.pnl_day_tip': 'Realized profit/loss in the last 24 hours',
-  'dash.pnl_week': 'PnL Week',
-  'dash.pnl_week_tip': 'Realized profit/loss for the current week (Mon–Sun)',
-  'dash.total_pnl_tip': 'Total realized profit/loss of the strategies (Momentum + Impulse); the "All-time on account" row is the realized PnL of all trading on the OKX account',
-  'dash.positions_count': 'Positions',
-  'dash.positions_count_tip': 'Number of open positions',
 
   'dash.open_positions': 'Open Positions',
-  'dash.no_positions': 'No open positions',
-  'dash.positions_hint': 'Positions will appear after starting the bot',
-  'dash.close': 'Close',
 
   'dash.trades': 'Trades',
-  'dash.total_pnl': 'Total PnL:',
-  'dash.no_trades': 'No trades yet',
 
   'dash.running': 'Running',
   'dash.stopped': 'Stopped',
-  'dash.positions': 'Positions',
   'dash.error': 'Error: ',
 
   // Reason labels

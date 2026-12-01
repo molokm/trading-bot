@@ -44,6 +44,9 @@ MAX_ORDERS_KEPT = 200
 MAX_SKIPPED_KEPT = 100
 LIVE_FLAG = "trend_mirror_live_enabled"
 LIVE_BOT_ID = "trend_live"
+# Conservative taker fee per side (same default the paper book uses).  Only
+# used for the mirror-side PnL estimate shown in the UI.
+MIRROR_FEE_PCT = 0.0008
 
 ClientProvider = Callable[[], Awaitable[object]]
 
@@ -373,14 +376,28 @@ class ShadowMirror:
             self._skip(ev, "no_mirrored_position")
             return None
         ts = int(ev.get("ts") or 0)
+        price = float(ev.get("price") or 0)
+        entry = float(pos.get("entry") or 0)
+        notional = float(pos.get("notional") or 0)
+        # Realised result of the mirrored leg, gross and net of a conservative
+        # taker fee on both sides.  This is a mirror-side estimate: the account
+        # level PnL still comes from OKX bills.
+        pnl = (price / entry - 1) * notional if entry else 0.0
+        fee = notional * MIRROR_FEE_PCT * 2
         order = {
             "kind": "close",
             "coin": coin,
             "inst_id": str(pos.get("inst_id") or ""),
             "side": "sell",
             "sz": float(pos.get("sz") or 0),
-            "price": float(ev.get("price") or 0),
-            "notional": round(float(pos.get("notional") or 0), 2),
+            "price": price,
+            "entry": entry,
+            "entry_ts": int(pos.get("ts") or 0),
+            "notional": round(notional, 2),
+            "pnl": round(pnl, 4),
+            "fee_est": round(fee, 4),
+            "pnl_net": round(pnl - fee, 4),
+            "pnl_pct": round((price / entry - 1) * 100, 2) if entry else 0.0,
             "reason": str(ev.get("reason") or ""),
             "ts": ts,
             "cl_ord_id": _cl_ord_id("close", coin, ts),
@@ -398,6 +415,11 @@ class ShadowMirror:
             for coin, pos in self.positions.items()
             if isinstance(pos, dict)
         ]
+        # Realised mirrored legs, newest first, for the history section.
+        trades = [
+            o for o in reversed(self.orders)
+            if o.get("kind") == "close" and not o.get("failed")
+        ][:20]
         return {
             "mode": self.mode,
             "equity": round(self.equity, 2),
@@ -414,6 +436,7 @@ class ShadowMirror:
             "instruments": len(self._universe & set(self.specs)) if self._universe else 0,
             "last_error": self.last_error,
             "orders": list(reversed(self.orders[-10:])),
+            "trades": trades,
             "skipped": list(reversed(self.skipped[-5:])),
         }
 

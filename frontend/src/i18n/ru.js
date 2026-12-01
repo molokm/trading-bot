@@ -54,30 +54,13 @@ const ru = {
   'login.https_note': 'Все данные передаются по HTTPS',
 
   // ── Dashboard ──
-  'dash.balance': 'Баланс',
-  'dash.balance_tip': 'Общая стоимость портфеля по рыночным ценам',
-  'dash.unrealized': 'Нереализ. PnL',
-  'dash.unrealized_tip': 'Нереализованная прибыль/убыток по открытым позициям',
-  'dash.pnl_day': 'PnL сегодня',
-  'dash.pnl_day_tip': 'Реализованная прибыль/убыток за последние 24 часа',
-  'dash.pnl_week': 'PnL неделя',
-  'dash.pnl_week_tip': 'Реализованная прибыль/убыток за текущую неделю (пн–вс)',
-  'dash.total_pnl_tip': 'Суммарная реализованная прибыль/убыток стратегий (Momentum + Impulse); строка «Всего по аккаунту» — реализованный PnL всей торговли на счёте OKX за всё время',
-  'dash.positions_count': 'Позиций',
-  'dash.positions_count_tip': 'Количество открытых позиций',
 
   'dash.open_positions': 'Открытые позиции',
-  'dash.no_positions': 'Нет открытых позиций',
-  'dash.positions_hint': 'Позиции появятся после запуска бота',
-  'dash.close': 'Закрыть',
 
   'dash.trades': 'Сделки',
-  'dash.total_pnl': 'Сумма PnL:',
-  'dash.no_trades': 'Сделок пока нет',
 
   'dash.running': 'Работает',
   'dash.stopped': 'Остановлен',
-  'dash.positions': 'Позиций',
   'dash.error': 'Ошибка: ',
 
   // Reason labels

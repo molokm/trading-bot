@@ -1194,6 +1194,14 @@ def test_live_mirror_closes_and_cancels_the_stop(monkeypatch):
     assert lc.orders[-1]["pos_side"] == "long"     # hedge close, never a short
     assert lc.cancels and lc.cancels[-1][1] == "a1"
     assert m.positions == {}
+    # History for the dashboard: entry, exit and mirror-side PnL.
+    trades = m.status()["trades"]
+    assert len(trades) == 1
+    assert trades[0]["entry"] == pytest.approx(100.0)
+    assert trades[0]["price"] == pytest.approx(90.0)
+    assert trades[0]["pnl"] == pytest.approx(-10.0)          # -10% on the $100 leg
+    assert trades[0]["pnl_net"] < trades[0]["pnl"]           # fees applied
+    assert trades[0]["reason"] == "signal"
 
 
 def test_live_mirror_enforces_the_daily_order_cap(monkeypatch):

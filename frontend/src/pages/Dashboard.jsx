@@ -1,11 +1,10 @@
 import React, { useState, useEffect, useMemo, useRef } from 'react'
 import {
-  Wallet, TrendingUp, TrendingDown, Activity, XCircle, Zap,
-  ArrowUpRight, ArrowDownRight, BarChart3, ScrollText,
-  Clock, RefreshCw, ShieldAlert, Wifi, WifiOff,
+  Wallet, TrendingUp, Activity, XCircle,
+  Clock, RefreshCw, ShieldAlert, Wifi,
 } from 'lucide-react'
 import { api, invalidateCache } from '../services/api'
-import { MetricCard, EnhancedMetricCard, StatusBadge, EmptyState, Loader } from '../components/ui'
+import { Link } from 'react-router-dom'
 import { useTranslation } from '../hooks/useTranslation'
 import { fmtTs } from '../utils/time'
 
@@ -21,97 +20,123 @@ function withTimeout(promise, ms = 12000) {
 }
 const safeCall = (p, ms = 12000) => withTimeout(p, ms).catch(() => null)
 
-/** Safe chronological compare for trade timestamps (ms number, ISO string, or empty). */
-function cmpTimeDesc(a, b) {
-  const toMs = (v) => {
-    if (v == null || v === '') return 0
-    if (typeof v === 'number' && Number.isFinite(v)) return v < 1e12 ? v * 1000 : v
-    const s = String(v).trim()
-    if (!s) return 0
-    if (/^\d+$/.test(s)) {
-      const n = Number(s)
-      return n < 1e12 ? n * 1000 : n
-    }
-    const ms = Date.parse(s)
-    return Number.isFinite(ms) ? ms : 0
-  }
-  return toMs(b) - toMs(a)
+/** Human age of a position: 3 дн, 5 ч, 12 мин. */
+function tsAge(ts) {
+  if (ts == null || ts === '') return null
+  let ms
+  if (typeof ts === 'number') ms = ts < 1e12 ? ts * 1000 : ts
+  else if (/^\d+$/.test(String(ts))) ms = Number(ts) < 1e12 ? Number(ts) * 1000 : Number(ts)
+  else ms = Date.parse(ts)
+  if (!Number.isFinite(ms)) return null
+  const diff = Date.now() - ms
+  if (diff < 0) return null
+  const days = Math.floor(diff / 86400000)
+  if (days >= 1) return `${days} дн`
+  const hours = Math.floor(diff / 3600000)
+  if (hours >= 1) return `${hours} ч`
+  return `${Math.max(1, Math.floor(diff / 60000))} мин`
 }
 
-/* ======= Animated Value - smooth colour transition ======= */
-function AnimatedValue({ children, className = '' }) {
+function reasonChip(reason) {
+  const r = String(reason || '').toLowerCase()
+  if (!r) return null
+  if (r.includes('stop') || r === 'sl') return { label: 'STOP', cls: 'text-[var(--loss)] bg-[var(--loss)]/10 border-[var(--loss)]/30' }
+  if (r.includes('trail')) return { label: 'TRAIL', cls: 'text-[var(--info)] bg-[var(--info)]/10 border-[var(--info)]/30' }
+  if (r.includes('take') || r === 'tp' || r === 'tp1' || r === 'tp2' || r.includes('partial')) return { label: 'TP', cls: 'text-[var(--profit)] bg-[var(--profit)]/10 border-[var(--profit)]/30' }
+  if (r.includes('manual')) return { label: 'ВРУЧНУЮ', cls: 'text-[var(--warn)] bg-[var(--warn)]/10 border-[var(--warn)]/30' }
+  if (r.includes('signal') || r.includes('ind_exit')) return { label: 'СИГНАЛ', cls: 'text-[var(--txt-secondary)] bg-[var(--surface)] border-[var(--border)]' }
+  return { label: r.toUpperCase().slice(0, 10), cls: 'text-[var(--txt-muted)] bg-[var(--surface)] border-[var(--border)]' }
+}
+
+function priceStr(v) {
+  const n = Number(v)
+  if (!Number.isFinite(n) || n <= 0) return '—'
+  return `$${n.toLocaleString(undefined, { maximumFractionDigits: n >= 1 ? 4 : 6 })}`
+}
+
+function SectionHead({ label, count }) {
   return (
-    <span className={`transition-all duration-500 ${className}`}>
-      {children}
-    </span>
+    <div className="flex items-center gap-2 px-4 pt-3 pb-1.5">
+      <span className="text-[0.62rem] font-semibold uppercase tracking-wider text-[var(--txt-muted)]">{label}</span>
+      {count != null && <span className="text-2xs mono text-[var(--txt-muted)]">{count}</span>}
+      <span className="h-px flex-1 bg-[var(--border)]/70" />
+    </div>
   )
 }
 
-/** Compact paper Trend book panel (ADMIN). No controls — env-gated on server. */
-function TrendDashPanel({ status, lastTrade, t }) {
-  if (!status) return null
-  const running = !!status.running
-  const enabled = status.enabled !== false && !status.reason
-  const pnl = Number(status.realized_pnl ?? 0)
-  const ret = Number(status.return_pct ?? 0)
-  const wr = status.win_rate_pct
-  const npos = (status.open_positions || []).length
-  const riskPct = status.risk_per_trade_pct
-  const gate = status.regime_symbol ? `${status.regime_symbol} ${status.regime_ma}d` : 'выкл'
-  const tp = lastTrade ? Number(lastTrade.pnl || 0) : null
-  const exitD = lastTrade?.exit_ts ? new Date(Number(lastTrade.exit_ts)).toLocaleDateString() : null
+/** One open position inside an engine card (paper or live). */
+function PosRow({ p, onClose, closingId }) {
+  const isLong = String(p.posSide || 'long').toLowerCase() !== 'short'
+  const coin = String(p.coin || p.instId || '').replace('-USDT-SWAP', '').replace('-USD-SWAP', '')
+  const size = parseFloat(p.pos || 0)
+  const entry = parseFloat(p.avgPx || 0)
+  const mark = parseFloat(p.markPx || 0)
+  const stop = parseFloat(p.stop || 0)
+  const notional = Number(p.notional || 0)
+  const upl = p.upl !== '' && p.upl != null && Number.isFinite(parseFloat(p.upl)) ? parseFloat(p.upl) : null
+  const roe = Number.isFinite(parseFloat(p.uplRatio)) ? parseFloat(p.uplRatio) * 100 : null
+  const age = tsAge(p.entry_ts)
+  const sizeStr = size
+    ? (size >= 1 ? size.toLocaleString(undefined, { maximumFractionDigits: 3 }) : size.toPrecision(4))
+    : '—'
+  const id = `${p.instId}_${p.posSide}_${p.account_mode}`
   return (
-    <div className="panel flex-shrink-0 !border-[var(--profit)]/30">
-      <div className="panel-header">
-        <TrendingUp size={13} className="text-[var(--profit)]" />
-        <span className="flex-1 truncate">Daily Trend Portfolio</span>
-        <span className="text-2xs px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-400 font-semibold">PAPER</span>
-        {running
-          ? <StatusBadge mode="live" label={t('dash.running')} />
-          : <StatusBadge mode="stopped" label={enabled ? t('dash.stopped') : 'OFF'} />}
-      </div>
-      <div className="p-3 space-y-2 text-2xs">
-        <div className="grid grid-cols-4 gap-1.5">
-          <div className="rounded-md bg-[var(--bg)] border border-[var(--border)] p-1.5">
-            <div className="text-[var(--txt-muted)]">PnL</div>
-            <div className={`mono font-semibold ${pnl >= 0 ? 'text-[var(--profit)]' : 'text-[var(--loss)]'}`}>
-              {pnl >= 0 ? '+' : ''}{pnl.toFixed(2)}
-            </div>
-          </div>
-          <div className="rounded-md bg-[var(--bg)] border border-[var(--border)] p-1.5">
-            <div className="text-[var(--txt-muted)]">Сделок</div>
-            <div className="mono font-semibold">{status.trades ?? 0}</div>
-          </div>
-          <div className="rounded-md bg-[var(--bg)] border border-[var(--border)] p-1.5">
-            <div className="text-[var(--txt-muted)]">WR</div>
-            <div className="mono font-semibold">{wr != null ? `${wr}%` : '-'}</div>
-          </div>
-          <div className="rounded-md bg-[var(--bg)] border border-[var(--border)] p-1.5">
-            <div className="text-[var(--txt-muted)]">Поз.</div>
-            <div className="mono font-semibold">{npos}</div>
-          </div>
-        </div>
-        <div className="flex flex-wrap gap-x-3 gap-y-0.5 text-[var(--txt-muted)]">
-          <span>Доход: <span className={`mono ${ret >= 0 ? 'text-[var(--profit)]' : 'text-[var(--loss)]'}`}>{ret >= 0 ? '+' : ''}{ret.toFixed(2)}%</span></span>
-          {riskPct != null && <span>Риск: <span className="mono text-[var(--txt)]">{Number(riskPct).toFixed(2)}%/сделку</span></span>}
-          <span>Гейт: <span className="mono text-[var(--txt)]">{gate}</span></span>
-          <span>Данные: <span className="mono text-[var(--txt)]">{status.source === 'binance' ? 'Binance' : 'OKX'}</span></span>
-        </div>
-        {lastTrade && (
-          <div className="flex items-center justify-between gap-2 text-[0.6rem] pt-1 border-t border-[var(--border)]/60">
-            <span className="text-[var(--txt-muted)] truncate">
-              Последняя: <span className="text-[var(--txt)] font-medium">{lastTrade.coin}</span>
-              {exitD ? ` · ${exitD}` : ''}
-            </span>
-            <span className={`mono font-semibold flex-shrink-0 ${tp >= 0 ? 'text-[var(--profit)]' : 'text-[var(--loss)]'}`}>
-              {tp >= 0 ? '+' : ''}{tp.toFixed(2)}
-            </span>
-          </div>
-        )}
-        {status.last_error && (
-          <div className="text-[0.6rem] text-[var(--warn)] break-words">Ошибка: {status.last_error}</div>
-        )}
-      </div>
+    <div className="flex flex-wrap items-center gap-x-3 gap-y-1 px-4 py-1.5 border-t border-[var(--border)]/40 text-2xs mono hover:bg-[var(--surface)]/40">
+      <span className="w-10 font-bold text-[var(--txt)]">{coin}</span>
+      <span className={`badge ${isLong ? 'badge-long' : 'badge-short'}`}>{isLong ? 'LONG' : 'SHORT'}</span>
+      {p.trend_live && <span className="badge badge-ai">TREND</span>}
+      <span className="text-[var(--txt-muted)]">разм <span className="text-[var(--txt)]">{sizeStr}</span></span>
+      {notional > 0 && (
+        <span className="text-[var(--txt-muted)]">объём <span className="text-[var(--txt)]">${notional.toLocaleString(undefined, { maximumFractionDigits: 0 })}</span></span>
+      )}
+      <span className="text-[var(--txt-muted)]">вход <span className="text-[var(--txt)]">{priceStr(entry)}</span></span>
+      {mark > 0 && <span className="text-[var(--txt-muted)]">марка <span className="text-[var(--txt)]">{priceStr(mark)}</span></span>}
+      {stop > 0 && <span className="text-[var(--txt-muted)]">стоп <span className="text-[var(--loss)]">{priceStr(stop)}</span></span>}
+      {age && <span className="text-[var(--txt-muted)]">{age}</span>}
+      {upl != null ? (
+        <span className={`ml-auto font-bold ${upl >= 0 ? 'text-[var(--profit)]' : 'text-[var(--loss)]'}`}>
+          {upl >= 0 ? '+' : ''}{upl.toFixed(2)}
+          {roe != null && <span className="ml-1 font-medium opacity-80">({roe >= 0 ? '+' : ''}{roe.toFixed(2)}%)</span>}
+        </span>
+      ) : <span className="ml-auto text-[var(--txt-muted)]">—</span>}
+      {onClose && (
+        <button
+          type="button"
+          onClick={() => onClose(p)}
+          disabled={closingId === id}
+          className="btn btn-danger btn-sm !py-0 !px-1.5"
+          title="Закрыть демо-позицию"
+        >
+          {closingId === id ? '…' : <XCircle size={11} />}
+        </button>
+      )}
+    </div>
+  )
+}
+
+/** One closed trade inside an engine card. */
+function TradeRow({ tr, kind = 'paper', locale }) {
+  const entry = Number(tr.entry ?? tr.entry_px ?? tr.entry_price ?? 0)
+  const exit = Number(tr.exit ?? tr.price ?? tr.exit_px ?? tr.exit_price ?? 0)
+  const pnl = Number(kind === 'live' ? (tr.pnl_net ?? tr.pnl ?? 0) : (tr.pnl ?? 0))
+  const sideRaw = String(tr.side ?? '').toLowerCase()
+  const isLong = kind === 'live' || sideRaw === '1' || sideRaw === 'long' || sideRaw === 'buy'
+  const ts = tr.exit_ts ?? tr.ts ?? tr.exit_time ?? tr.time
+  const chip = reasonChip(tr.reason)
+  const r = Number(tr.r_multiple)
+  return (
+    <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5 px-4 py-1.5 border-t border-[var(--border)]/40 text-2xs mono hover:bg-[var(--surface)]/40">
+      <span className="w-16 text-[var(--txt-muted)]">{ts ? fmtTs(ts, locale) : '—'}</span>
+      <span className="w-10 font-bold text-[var(--txt)]">{String(tr.coin || '').toUpperCase()}</span>
+      <span className={`badge ${isLong ? 'badge-long' : 'badge-short'}`}>{isLong ? 'LONG' : 'SHORT'}</span>
+      <span className="text-[var(--txt-muted)]">{priceStr(entry)} → <span className="text-[var(--txt)]">{priceStr(exit)}</span></span>
+      {chip && <span className={`badge border ${chip.cls}`}>{chip.label}</span>}
+      {Number.isFinite(r) && kind !== 'live' && (
+        <span className="text-[var(--txt-muted)]">{r >= 0 ? '+' : ''}{r.toFixed(1)}R</span>
+      )}
+      <span className={`ml-auto font-bold ${pnl >= 0 ? 'text-[var(--profit)]' : 'text-[var(--loss)]'}`}>
+        {kind === 'live' && '≈'}{pnl >= 0 ? '+' : ''}${Math.abs(pnl).toFixed(2)}
+      </span>
     </div>
   )
 }
@@ -121,32 +146,30 @@ export default function Dashboard({ health, connected, isGuest, isAdmin }) {
   const [portfolio, setPortfolio] = useState(null)
   const [positions, setPositions] = useState([])
   const [trendStatus, setTrendStatus] = useState(null)
-  const [trendLastTrade, setTrendLastTrade] = useState(null)
+  const [trendTrades, setTrendTrades] = useState([])
   const [liveStatus, setLiveStatus] = useState(null)
   const [livePnl, setLivePnl] = useState(null)
-  const [tradeLog, setTradeLog] = useState([])
   const [pnl, setPnl] = useState(null)
-  // Drop PnL + trade log when switching Demo ↔ Live - never mix modes
+  // Drop PnL when switching Demo ↔ Live - never mix modes
   useEffect(() => {
     setPnl(null)
-    setTradeLog([])
     setPositions([])
   }, [demoMode])
 
   // Paper trend book (ADMIN only) — own light poll, independent of the AI tiers.
   useEffect(() => {
-    if (!isAdmin) { setTrendStatus(null); setTrendLastTrade(null); return }
+    if (!isAdmin) { setTrendStatus(null); setTrendTrades([]); return }
     let cancelled = false
     const pull = async () => {
       try {
         const [st, pos, tr] = await Promise.all([
           api.trendStatus().catch(() => null),
           api.trendPositions().catch(() => null),
-          api.trendTrades(1).catch(() => null),
+          api.trendTrades(10).catch(() => null),
         ])
         if (cancelled || !st) return
         setTrendStatus({ ...st, open_positions: pos?.positions || [] })
-        setTrendLastTrade((tr?.trades || [])[0] || null)
+        setTrendTrades(tr?.trades || [])
       } catch { /* ignore */ }
     }
     pull()
@@ -261,18 +284,6 @@ export default function Dashboard({ health, connected, isGuest, isAdmin }) {
       let pnlData = null
       let livePnlData = null
       if (dash) {
-        const demoRows = (dash.trades || []).filter(t => (t.account_mode || 'demo') !== 'live')
-        const liveRows = (dash.trades || []).filter(t => (t.account_mode || 'demo') === 'live')
-        const byKey = new Map()
-        for (const t of demoRows) {
-          const k = `${t.ord_id || ''}|${t.inst || t.symbol || ''}|${t.time || ''}|demo`
-          byKey.set(k, { ...t, account_mode: 'demo', symbol: t.symbol || t.inst || t.coin || '', coin: t.coin || t.inst || t.symbol || '', inst_id: t.inst_id || (t.inst ? `${String(t.inst).replace(/-USDT-SWAP$/,'')}-USDT-SWAP` : '') || t.symbol || '', entry_px: t.entry_px ?? t.entry_price ?? t.entry ?? t.avg_px, exit_px: t.exit_px ?? t.exit_price ?? t.exit ?? t.avg_px ?? t.px, bot: t.bot || 'Daily Trend' })
-        }
-        for (const t of liveRows) {
-          const k = `${t.ord_id || ''}|${t.inst || t.symbol || ''}|${t.time || ''}|live`
-          byKey.set(k, { ...t, account_mode: 'live', symbol: t.symbol || t.inst || t.coin || '', coin: t.coin || t.inst || t.symbol || '', inst_id: t.inst_id || (t.inst ? `${String(t.inst).replace(/-USDT-SWAP$/,'')}-USDT-SWAP` : '') || t.symbol || '', entry_px: t.entry_px ?? t.entry_price ?? t.entry ?? t.avg_px, exit_px: t.exit_px ?? t.exit_price ?? t.exit ?? t.avg_px ?? t.px, bot: t.bot || 'Daily Trend' })
-        }
-        setTradeLog([...byKey.values()])
         pnlData = dash?.pnl || {}
         if (pnlData && pnlData.total != null) {
           setPnl({ ...pnlData, account_mode: pnlData.account_mode || 'demo' })
@@ -288,9 +299,7 @@ export default function Dashboard({ health, connected, isGuest, isAdmin }) {
           setLivePnl(livePnlData)
         }
       } else {
-        const [trades, liveTr, _pnlData, _livePnlData] = await Promise.all([
-          safeCall(api.getPairedTrades(500), 15000),
-          safeCall(api.liveTrades(), 15000),
+        const [_pnlData, _livePnlData] = await Promise.all([
           safeCall(api.getPnlSummary({ mode: 'demo' }).catch(() => api.getPnl({ mode: 'demo' })), 15000),
           safeCall(api.getPnlSummary({ mode: 'live' }).catch(() => api.getPnl({ mode: 'live' })), 15000),
         ])
@@ -298,25 +307,6 @@ export default function Dashboard({ health, connected, isGuest, isAdmin }) {
         if (livePnlData && !livePnlData.detail && livePnlData.total != null) {
           setLivePnl({ ...livePnlData, account_mode: 'live' })
         }
-        const demoRows = trades?.trades || []
-        const liveRows = (liveTr?.trades || liveTr || []).map(t => ({
-          ...t,
-          account_mode: 'live',
-          inst_id: t.inst_id || t.symbol,
-          entry_px: t.entry_px ?? t.entry_price ?? t.entry,
-          exit_px: t.exit_px ?? t.exit_price ?? t.exit,
-          bot: t.bot || 'Daily Trend',
-        }))
-        const byKey = new Map()
-        for (const t of demoRows) {
-          const k = `${t.ord_id || t.entry_ord_id || ''}|${t.inst_id}|${t.exit_time || t.time}|demo`
-          byKey.set(k, { ...t, account_mode: t.account_mode || 'demo' })
-        }
-        for (const t of liveRows) {
-          const k = `${t.ord_id || ''}|${t.inst_id || t.symbol}|${t.time || t.exit_time}|live`
-          byKey.set(k, t)
-        }
-        setTradeLog([...byKey.values()])
         pnlData = _pnlData
       }
       if (pnlData && !pnlData.detail && (pnlData.total != null || pnlData['1d'] != null || pnlData.per_bot)) {
@@ -484,7 +474,7 @@ export default function Dashboard({ health, connected, isGuest, isAdmin }) {
 
 
   // Single source of truth: /api/pnl engine (epoch 2026-09-01).
-  // Do NOT sum tradeLog client-side - that path mixed untagged/legacy rows.
+  // Never sum exchange rows client-side - that path mixed untagged/legacy rows.
   const pnlTotal = (() => {
     if (!pnlModeOk) return 0
     if (pnl && pnl.total != null) return Number(pnl.total)
@@ -495,39 +485,6 @@ export default function Dashboard({ health, connected, isGuest, isAdmin }) {
     if (pnl && pnl['1d'] != null) return Number(pnl['1d'])
     return 0
   })()
-  const pnlWeek = (() => {
-    if (!pnlModeOk) return 0
-    if (pnl && pnl.week != null) return Number(pnl.week)
-    return 0
-  })()
-
-  // Closed trades for the card: OKX-paired log only (no in-memory bot log merges).
-  const allTrades = useMemo(() => {
-    // Keep full log; UI splits DEMO vs MIRROR below
-    const combined = [...(tradeLog || [])]
-    combined.sort((a, b) => {
-      const ta = a.exit_time || a.entry_time || a.time || a.timestamp || ''
-      const tb = b.exit_time || b.entry_time || b.time || b.timestamp || ''
-      return cmpTimeDesc(ta, tb)
-    })
-    return combined
-  }, [tradeLog])
-
-  // Closed trades for the single «Сделки» panel - DEMO + LIVE, badge per row
-  const closedTradesForTable = useMemo(() => {
-    return allTrades.filter(t => {
-      const r = (t.reason || t.state || '').toLowerCase()
-      if (r === 'open' || r === 'add' || r === 'tp1' || r === 'partial_tp') return false
-      return true
-    }).map(t => {
-      const m = String(t.account_mode || t.mode || '').toLowerCase()
-      return {
-        ...t,
-        account_mode: m === 'live' ? 'live' : 'demo',
-        bot: t.bot || 'Daily Trend',
-      }
-    })
-  }, [allTrades])
 
   // Exchange positions that no live-mirror trade owns (manual or lost claim).
   // Only meaningful in live view: in demo view the list is a different account.
@@ -553,13 +510,6 @@ export default function Dashboard({ health, connected, isGuest, isAdmin }) {
     })
   }, [positions, liveStatus?.open_positions, demoMode])
 
-
-  // Sparkline data for golden-zone MetricCards (stable random 10-point trends)
-  const sparkData = useMemo(() =>
-    Array.from({ length: 10 }, () =>
-      Array.from({ length: 10 }, () => Math.random() * 100)
-    )
-  , [])
 
   const handleClosePosition = async (p) => {
     const mode = String(p.account_mode || 'demo').toLowerCase() === 'live' ? 'live' : 'demo'
@@ -649,9 +599,6 @@ export default function Dashboard({ health, connected, isGuest, isAdmin }) {
   const liveToday = Number(
     liveStatus?.session_pnl ?? liveStatus?.pnl_1d ?? livePnl?.['1d'] ?? 0,
   )
-  const liveWeek = Number(
-    liveStatus?.week ?? liveStatus?.pnl_week ?? livePnl?.week ?? 0,
-  )
   const liveTotal = Number(
     liveStatus?.total_pnl ?? liveStatus?.strategy_realized ?? livePnl?.total ?? 0,
   )
@@ -684,25 +631,29 @@ export default function Dashboard({ health, connected, isGuest, isAdmin }) {
 
 
   const fmt = (v, d = 2) => v != null ? v.toFixed(d) : '---'
-  const fmtTime = (ts) => fmtTs(ts, locale)
-  const ageLabel = (ts) => {
-    if (ts == null || ts === '') return null
-    let ms
-    if (typeof ts === 'number') ms = ts < 1e12 ? ts * 1000 : ts
-    else if (/^\d+$/.test(String(ts))) ms = Number(ts) < 1e12 ? Number(ts) * 1000 : Number(ts)
-    else ms = Date.parse(ts)
-    if (!Number.isFinite(ms)) return null
-    const diff = Date.now() - ms
-    if (diff < 0) return null
-    const days = Math.floor(diff / 86400000)
-    if (days >= 1) return `${days} дн`
-    const hours = Math.floor(diff / 3600000)
-    if (hours >= 1) return `${hours} ч`
-    return `${Math.max(1, Math.floor(diff / 60000))} мин`
-  }
+
+  // ── Card view models ────────────────────────────────────────────────
+  const trendRunning = !!trendStatus?.running
+  const trendEnabled = trendStatus?.enabled !== false && !trendStatus?.reason
+  const trendPnl = Number(trendStatus?.realized_pnl ?? 0)
+  const trendRet = Number(trendStatus?.return_pct ?? 0)
+  const trendWr = trendStatus?.win_rate_pct
+  const trendRisk = trendStatus?.risk_per_trade_pct
+  const trendGate = trendStatus?.regime_symbol ? `${trendStatus.regime_symbol} ${trendStatus.regime_ma}d` : '—'
+  const trendSource = trendStatus?.source === 'binance' ? 'Binance' : 'OKX'
+  const trendSince = trendStatus?.live_since ? new Date(Number(trendStatus.live_since)).toLocaleDateString() : null
+  const trendCount = trendStatus?.trades ?? trendTrades.length
+  const mirror = trendStatus?.mirror || {}
+  const mirrorTrades = mirror.trades || []
+  const mirrorArmed = !!mirror.live_enabled
+  const mirrorClientReady = !!mirror.client_ready
+  const mirrorMaxOrder = Number(mirror.max_notional ?? mirror.limits?.max_notional ?? 0)
+  const mirrorMaxTotal = Number(mirror.max_total_notional ?? mirror.limits?.max_total_notional ?? 0)
+  const mirrorDailyCap = Number(mirror.daily_cap ?? mirror.limits?.daily_cap ?? 0)
+  const mirrorOrdersToday = Number(mirror.orders_today ?? 0)
 
   return (
-    <div className="dash-root h-full flex flex-col p-4 gap-3 overflow-hidden">
+    <div className="dash-root h-full flex flex-col p-3 md:p-4 gap-3 overflow-y-auto">
 
       {!connected && (
         <div className="flex-shrink-0 flex items-center gap-2 px-3 py-2 rounded-lg border border-[var(--loss)]/30 bg-[var(--loss-dim)] text-2xs text-[var(--loss)]">
@@ -711,7 +662,7 @@ export default function Dashboard({ health, connected, isGuest, isAdmin }) {
         </div>
       )}
 
-      {/* === Status strip (Phase 5 UX) === */}
+      {/* === Status strip === */}
       <div className="dash-status-strip flex-shrink-0 flex flex-wrap items-center gap-2 px-1">
         <span
           className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-2xs border ${
@@ -823,380 +774,189 @@ export default function Dashboard({ health, connected, isGuest, isAdmin }) {
         </div>
       )}
 
-      {/* === GOLDEN ZONE - Key Metrics === */}
-      <div data-tour="metrics" className="dash-metrics flex-shrink-0 grid grid-cols-2 md:grid-cols-3 lg:grid-cols-6 gap-3">
-        <EnhancedMetricCard
-          className="metric-hide-mobile max-md:hidden"
-          label={t('dash.balance')}
-          value={
-            <span className="inline-flex items-baseline gap-0.5 mono">
-              <span title="Демо">{totalEquity ? `$${Number(totalEquity).toLocaleString(undefined, { maximumFractionDigits: 0 })}` : '-'}</span>
-              <span className="text-[var(--txt-muted)] text-[0.85em]">/</span>
-              <span title="Лайф" className={liveConnected ? '' : 'text-[var(--txt-muted)]'}>
-                {liveConnected && liveEquity ? `$${liveEquity.toLocaleString(undefined, { maximumFractionDigits: 0 })}` : '-'}
-              </span>
+      {/* === KPI strip - one line, no boxes === */}
+      <div className="dash-kpi flex-shrink-0 flex flex-wrap items-stretch gap-x-6 gap-y-2 px-1">
+        <div className="min-w-[8.5rem]">
+          <div className="text-[0.6rem] uppercase tracking-wider text-[var(--txt-muted)]">Equity · демо / лайф</div>
+          <div className="mono text-lg md:text-xl font-bold text-[var(--txt)] leading-tight">
+            {totalEquity ? `$${Number(totalEquity).toLocaleString(undefined, { maximumFractionDigits: 0 })}` : '—'}
+            <span className="mx-1 text-[var(--txt-muted)] font-normal">/</span>
+            <span className={liveConnected ? '' : 'text-[var(--txt-muted)]'}>
+              {liveConnected && liveEquity ? `$${liveEquity.toLocaleString(undefined, { maximumFractionDigits: 0 })}` : '—'}
             </span>
-          }
-          icon={Wallet}
-          mono
-          tip={`${t('dash.balance_tip')} · демо / лайф`}
-          sparkData={sparkData[0]}
-          subtitle="демо / лайф"
-        />
-        <EnhancedMetricCard
-          label={t('dash.unrealized')}
-          value={dualPnlNode(unrealizedPnl, liveUnreal)}
-          changeType={unrealizedPnl >= 0 ? 'positive' : 'negative'}
-          icon={Activity}
-          mono
-          tip={`${t('dash.unrealized_tip')} · демо / лайф`}
-          sparkData={sparkData[1]}
-        />
-        <EnhancedMetricCard
-          label={t('dash.pnl_day')}
-          value={dualPnlNode(pnlDay, liveToday)}
-          changeType={pnlDay >= 0 ? 'positive' : 'negative'}
-          icon={pnlDay >= 0 ? TrendingUp : TrendingDown}
-          mono
-          tip={`${t('dash.pnl_day_tip')} · демо / лайф`}
-          sparkData={sparkData[2]}
-        />
-        <EnhancedMetricCard
-          label={t('dash.pnl_week')}
-          value={dualPnlNode(pnlWeek, liveWeek)}
-          changeType={pnlWeek >= 0 ? 'positive' : 'negative'}
-          icon={BarChart3}
-          mono
-          tip={`${t('dash.pnl_week_tip')} · демо / лайф`}
-          sparkData={sparkData[3]}
-        />
-        <EnhancedMetricCard
-          label={t('dash.total_pnl')}
-          value={
-            <div className="flex flex-col gap-0.5">
-              <span>{dualPnlNode(pnlTotal, liveTotal)}</span>
-              {pnl?.before_week != null && (
-                <div className="text-[0.55rem] leading-tight text-[var(--txt-muted)]">
-                  до пн: {Number(pnl.before_week) >= 0 ? '+' : ''}{Number(pnl.before_week).toFixed(0)}
-                  {' · '}нед: {Number(pnl.week) >= 0 ? '+' : ''}{Number(pnl.week || 0).toFixed(0)}
-                  {pnl.trades_before_week != null ? ` (${pnl.trades_before_week}+${pnl.trades_week || 0})` : ''}
-                </div>
-              )}
-            </div>
-          }
-          changeType={pnlTotal >= 0 ? 'positive' : 'negative'}
-          icon={pnlTotal >= 0 ? ArrowUpRight : ArrowDownRight}
-          mono
-          tip={t('dash.total_pnl_tip')}
-          sparkData={sparkData[4]}
-        />
-        <MetricCard
-          className="metric-hide-mobile max-md:hidden"
-          label={t('dash.positions_count')}
-          value={<AnimatedValue>{displayPositions.length}</AnimatedValue>}
-          mono
-          tip={t('dash.positions_count_tip')}
-          sparkData={sparkData[5]}
-        />
+          </div>
+        </div>
+        <div className="w-px bg-[var(--border)] self-stretch hidden sm:block" />
+        <div className="min-w-[8.5rem]">
+          <div className="text-[0.6rem] uppercase tracking-wider text-[var(--txt-muted)]">Общий PnL · демо / лайф</div>
+          <div className="text-lg md:text-xl font-bold leading-tight">{dualPnlNode(pnlTotal, liveTotal)}</div>
+        </div>
+        <div className="w-px bg-[var(--border)] self-stretch hidden sm:block" />
+        <div className="min-w-[8rem]">
+          <div className="text-[0.6rem] uppercase tracking-wider text-[var(--txt-muted)]">PnL за день · демо / лайф</div>
+          <div className="text-lg md:text-xl font-bold leading-tight">{dualPnlNode(pnlDay, liveToday)}</div>
+        </div>
+        <div className="w-px bg-[var(--border)] self-stretch hidden sm:block" />
+        <div className="min-w-[7rem]">
+          <div className="text-[0.6rem] uppercase tracking-wider text-[var(--txt-muted)]">Открыто · бумага / лайф</div>
+          <div className="mono text-lg md:text-xl font-bold leading-tight">
+            <span className="text-amber-400">{paperPositions.length}</span>
+            <span className="mx-1 text-[var(--txt-muted)] font-normal">/</span>
+            <span className="text-[var(--profit)]">{mirrorPositions.length}</span>
+          </div>
+        </div>
       </div>
 
+      {/* === Two engine cards: OPEN + HISTORY inside each === */}
+      <div className="grid grid-cols-1 lg:grid-cols-2 gap-3 items-start">
 
-      <div className="dash-main-grid flex-1 grid grid-cols-1 lg:grid-cols-[1fr_380px] gap-3 min-h-0 main-grid">
-
-        {/* === LEFT - Positions + Trades === */}
-        <div className="dash-left flex flex-col gap-3 min-h-0 overflow-hidden">
-
-          {/* Open Positions - PAPER + LIVE + DEMO in one panel */}
-          <div className="dash-positions dash-panel panel flex-1 flex flex-col min-h-0">
-            <div className="panel-header">
-              <Zap size={13} className="text-[var(--profit)]" />
-              <span>{t('dash.open_positions')}</span>
-              <span className="ml-auto flex items-center gap-2 text-[var(--txt-muted)] mono text-2xs">
-                <span className="text-amber-400" title="Бумажная книга тренда — вне биржи">PAPER {paperPositions.length}</span>
-                <span className="text-[var(--profit)]" title="Реальные позиции зеркала на OKX">LIVE {mirrorPositions.length}</span>
-                <span className="text-[var(--txt-secondary)]" title="Демо-счёт биржи">DEMO {demoPositions.length}</span>
-              </span>
+        {/* Daily Trend · PAPER */}
+        <div className="panel flex flex-col !border-amber-500/25">
+          <div className="flex items-start gap-3 px-4 py-3">
+            <TrendingUp size={16} className="text-amber-400 mt-0.5 flex-shrink-0" />
+            <div className="min-w-0 flex-1">
+              <div className="flex items-center gap-2 flex-wrap">
+                <span className="font-bold text-sm text-[var(--txt)]">Daily Trend</span>
+                <span className="badge bg-amber-500/15 text-amber-400">PAPER</span>
+                <span className={`inline-flex items-center gap-1 text-2xs ${trendRunning ? 'text-[var(--profit)]' : 'text-[var(--txt-muted)]'}`}>
+                  <span className={`w-1.5 h-1.5 rounded-full ${trendRunning ? 'bg-[var(--profit)]' : 'bg-[var(--txt-muted)]'}`} />
+                  {trendRunning ? t('dash.running') : (trendEnabled ? t('dash.stopped') : 'OFF')}
+                </span>
+              </div>
+              <div className="mt-1 flex flex-wrap gap-x-3 gap-y-0.5 text-2xs text-[var(--txt-muted)] mono">
+                <span>сделок <span className="text-[var(--txt)]">{trendCount}</span></span>
+                <span>WR <span className="text-[var(--txt)]">{trendWr != null ? `${trendWr}%` : '—'}</span></span>
+                <span>риск <span className="text-[var(--txt)]">{trendRisk != null ? `${Number(trendRisk).toFixed(2)}%` : '—'}</span></span>
+                <span>гейт <span className="text-[var(--txt)]">{trendGate}</span></span>
+              </div>
             </div>
-            <div className="flex items-center gap-1 px-2 pt-1 pb-0">
-              {demoPositions.length > 0 && (
-                <button
-                  onClick={() => handleCloseAll('demo')}
-                  disabled={closingAll === 'demo'}
-                  className="text-[0.6rem] px-2 py-0.5 rounded bg-[var(--warn-dim)] text-[var(--warn)] hover:bg-[var(--warn)]/20 transition disabled:opacity-50"
-                >
-                  {closingAll === 'demo' ? '...' : 'Закрыть все DEMO'}
-                </button>
-              )}
-            </div>
-            <div className="flex-1 overflow-auto p-2 space-y-2">
-              {loading ? (
-                <div className="flex items-center justify-center py-12"><Loader /></div>
-              ) : displayPositions.length === 0 ? (
-                <EmptyState icon={Zap} text={t('dash.no_positions')} sub={t('dash.positions_hint')} />
-              ) : (
-                displayPositions.map((p, i) => {
-                  const upl = parseFloat(p.upl || 0)
-                  const hasUpl = p.upl !== '' && p.upl != null && Number.isFinite(upl)
-                  const roe = parseFloat(p.uplRatio || 0) * 100
-                  const rawMode = String(p.account_mode || 'demo').toLowerCase()
-                  const mode = rawMode === 'paper' || rawMode === 'live' ? rawMode : 'demo'
-                  const posId = `${p.instId}_${p.posSide}_${mode}`
-                  const side = (p.posSide || 'long').toLowerCase()
-                  const isLong = side !== 'short'
-                  const pair = (p.instId || p.coin || '').replace('-USDT-SWAP', '').replace('-USD-SWAP', '')
-                  const lever = p.lever ? `${p.lever}x` : ''
-                  const entry = parseFloat(p.avgPx || 0)
-                  const mark = parseFloat(p.markPx || 0)
-                  const size = parseFloat(p.pos || 0)
-                  const notional = Number(p.notional || 0)
-                  const stop = parseFloat(p.stop || 0)
-                  const age = ageLabel(p.entry_ts)
-                  const sizeStr = size
-                    ? (size >= 1 ? size.toLocaleString(undefined, { maximumFractionDigits: 3 }) : size.toPrecision(4))
-                    : '-'
-                  return (
-                    <div
-                      key={posId || i}
-                      className={`pos-card ${mode === 'live' ? 'pos-live' : ''}`}
-                      style={{ boxShadow: `inset 3px 0 0 ${upl >= 0 ? 'var(--profit)' : 'var(--loss)'}` }}
-                    >
-                      <div className="flex items-start justify-between gap-2">
-                        <div className="flex items-center gap-2 flex-wrap min-w-0">
-                          <span className="font-semibold text-[var(--txt)] text-sm">{pair || '-'}</span>
-                          <span className={`badge ${isLong ? 'badge-long' : 'badge-short'}`}>
-                            {isLong ? 'LONG' : 'SHORT'}{lever ? ` · ${lever}` : ''}
-                          </span>
-                          {mode === 'paper' ? (
-                            <span className="badge bg-amber-500/15 text-amber-400">PAPER</span>
-                          ) : mode === 'live' ? (
-                            <span className="badge badge-live">LIVE</span>
-                          ) : (
-                            <span className="badge badge-demo">DEMO</span>
-                          )}
-                          {mode === 'live' && p.trend_live && (
-                            <span className="badge badge-ai">TREND</span>
-                          )}
-                        </div>
-                        <div className={`text-right mono font-bold text-sm ${upl >= 0 ? 'text-[var(--profit)]' : 'text-[var(--loss)]'}`}>
-                          {hasUpl ? `${upl >= 0 ? '+' : ''}${upl.toFixed(2)}` : '—'}
-                          {hasUpl && (
-                            <div className={`text-2xs font-medium ${roe >= 0 ? 'text-[var(--profit)]' : 'text-[var(--loss)]'}`}>
-                              {roe >= 0 ? '+' : ''}{roe.toFixed(2)}%
-                            </div>
-                          )}
-                        </div>
-                      </div>
-                      <div className="mt-1.5 flex flex-wrap items-center gap-x-3 gap-y-1 text-2xs text-[var(--txt-muted)] mono">
-                        <span>Размер <span className="text-[var(--txt)]">{sizeStr}</span></span>
-                        {notional > 0 && (
-                          <span>Объём <span className="text-[var(--txt)]">${notional.toLocaleString(undefined, { maximumFractionDigits: 0 })}</span></span>
-                        )}
-                        <span>Вход <span className="text-[var(--txt)]">{entry ? `$${entry.toLocaleString(undefined, { maximumFractionDigits: 4 })}` : '-'}</span></span>
-                        <span>Марка <span className="text-[var(--txt)]">{mark ? `$${mark.toLocaleString(undefined, { maximumFractionDigits: 4 })}` : '-'}</span></span>
-                        {stop > 0 && (
-                          <span>Стоп <span className="text-[var(--loss)]">${stop.toLocaleString(undefined, { maximumFractionDigits: 4 })}</span></span>
-                        )}
-                        {age && <span className="text-[var(--txt-muted)]">{age}</span>}
-                        {mode === 'demo' && !isGuest ? (
-                          <button
-                            type="button"
-                            className="ml-auto btn btn-danger btn-sm !py-0.5 !px-2 inline-flex items-center gap-1"
-                            onClick={() => handleClosePosition(p)}
-                            disabled={closing === posId}
-                            title={t('dash.close') || 'Закрыть'}
-                          >
-                            {closing === posId ? <Loader /> : <XCircle size={11} />}
-                            {t('dash.close') || 'Закрыть'}
-                          </button>
-                        ) : (
-                          <span className="ml-auto text-[0.6rem] text-[var(--txt-muted)]" title="LIVE и бумажные позиции закрывает только бот.">
-                            только чтение
-                          </span>
-                        )}
-                      </div>
-                    </div>
-                  )
-                })
-              )}
+            <div className="text-right flex-shrink-0">
+              <div className={`mono text-xl font-bold leading-tight ${trendRet >= 0 ? 'text-[var(--profit)]' : 'text-[var(--loss)]'}`}>
+                {trendRet >= 0 ? '+' : ''}{trendRet.toFixed(2)}%
+              </div>
+              <div className={`mono text-2xs ${trendPnl >= 0 ? 'text-[var(--profit)]' : 'text-[var(--loss)]'}`}>
+                {trendPnl >= 0 ? '+' : '−'}${Math.abs(trendPnl).toFixed(2)}
+              </div>
             </div>
           </div>
 
-          {/* Trades - DEMO + LIVE; mobile shows last 3 */}
-          <div className="dash-trades dash-panel panel flex-1 flex flex-col min-h-0">
-            <div className="panel-header">
-              <Activity size={13} className="text-accent-purple" />
-              <span>{t('dash.trades')}</span>
-              <span className="ml-auto flex items-center gap-2 text-[var(--txt-muted)] mono text-2xs">
-                <span className="text-blue-400">DEMO {closedTradesForTable.filter(t => t.account_mode !== 'live').length}</span>
-                <span className="text-[var(--profit)]">LIVE {closedTradesForTable.filter(t => t.account_mode === 'live').length}</span>
-              </span>
-            </div>
-            <div className="flex-1 overflow-auto">
-              <table className="data-table">
-                <thead>
-                  <tr>
-                    <th>Время</th>
-                    <th>Пара</th>
-                    <th>Напр.</th>
-                    <th className="text-right col-hide-mobile">Вход</th>
-                    <th className="text-right col-hide-mobile">Выход</th>
-                    <th className="text-right">PnL</th>
-                    <th className="col-hide-mobile">Статус</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {closedTradesForTable.slice(0, 200).map((tr, i) => {
-                    const pnlVal = parseFloat(tr.pnl || 0)
-                    const sideRaw = String(tr.pos_side || tr.side || '').toLowerCase()
-                    const sideKnown = ['long', 'short', 'buy', 'sell'].includes(sideRaw)
-                    const isLong = sideRaw === 'long' || sideRaw === 'buy'
-                    const pair = String(tr.symbol || tr.inst || tr.inst_id || tr.coin || '')
-                      .replace(/-USDT-SWAP$/i, '').replace(/-USDT$/i, '').replace(/-SWAP$/i, '')
-                    const reason = (tr.reason || tr.state || 'closed').toLowerCase()
-                    const reasonLabel = (() => {
-                      if (reason.startsWith('ind_exit')) return 'СИГНАЛ'
-                      if (reason.includes('stop') || reason === 'sl') return 'SL'
-                      if (reason.includes('trail')) return 'TRAIL'
-                      if (reason.includes('take') || reason === 'tp' || reason === 'tp1' || reason === 'tp2') return 'TP'
-                      if (reason === 'partial' || reason === 'partial_tp') return 'TP1'
-                      if (reason === 'manual' || reason === 'manual_close') return 'ВРУЧНУЮ'
-                      if (reason === 'liq' || reason.includes('liquid')) return 'ЛИКВИДАЦИЯ'
-                      if (reason === 'disaster_stop') return 'DISASTER'
-                      if (reason.includes('guard')) return 'GUARD'
-                      if (reason === 'closed' || reason === 'close' || reason === '') return 'ЗАКРЫТА'
-                      return reason.toUpperCase()
-                    })()
-                    const mode = String(tr.account_mode || 'demo').toLowerCase() === 'live' ? 'live' : 'demo'
-                    return (
-                      <tr key={`${mode}_${tr.ord_id || i}_${tr.time || i}`} className={i >= 3 ? 'row-hide-mobile' : undefined}>
-                        <td className="text-2xs mono text-[var(--txt-muted)]">{fmtTime(tr.exit_time || tr.time || tr.entry_time)}</td>
-                        <td className="text-[var(--txt)] font-medium whitespace-nowrap">
-                          {pair || '-'}
-                          {mode === 'live' ? (
-                            <span className="badge badge-live ml-1">LIVE</span>
-                          ) : (
-                            <span className="badge badge-demo ml-1">DEMO</span>
-                          )}
-                        </td>
-                        <td>
-                          {sideKnown ? (
-                            <span className={`badge ${isLong ? 'badge-long' : 'badge-short'}`}>
-                              {isLong ? 'LONG' : 'SHORT'}
-                            </span>
-                          ) : (
-                            <span className="text-2xs text-[var(--txt-muted)]">—</span>
-                          )}
-                        </td>
-                        <td className="text-right mono text-2xs col-hide-mobile">
-                          {(() => {
-                            const v = Number(tr.entry_px ?? tr.entry_price ?? tr.entry ?? 0)
-                            return Number.isFinite(v) && v > 0
-                              ? `$${v.toLocaleString(undefined, { maximumFractionDigits: 2 })}`
-                              : '—'
-                          })()}
-                        </td>
-                        <td className="text-right mono text-2xs col-hide-mobile">
-                          {(() => {
-                            const v = Number(tr.exit_px ?? tr.exit_price ?? tr.exit ?? tr.avg_px ?? tr.px ?? 0)
-                            return Number.isFinite(v) && v > 0
-                              ? `$${v.toLocaleString(undefined, { maximumFractionDigits: 2 })}`
-                              : '—'
-                          })()}
-                        </td>
-                        <td className="text-right">
-                          {tr.pnl != null ? (
-                            <span className={`mono text-2xs font-bold ${pnlVal >= 0 ? 'text-[var(--profit)]' : 'text-[var(--loss)]'}`}>
-                              {pnlVal >= 0 ? '+' : ''}{pnlVal.toFixed(2)}
-                            </span>
-                          ) : '-'}
-                        </td>
-                        <td className="col-hide-mobile">
-                          <span className={`text-2xs font-bold px-1.5 py-0.5 rounded ${pnlVal >= 0 ? 'bg-[var(--profit)]/10 text-[var(--profit)] border border-[var(--profit)]/30' : 'bg-[var(--loss)]/10 text-[var(--loss)] border border-[var(--loss)]/30'}`}>
-                            {reason === 'open' ? 'ОТКРЫТА' : reasonLabel}
-                          </span>
-                        </td>
-                      </tr>
-                    )
-                  })}
-                </tbody>
-              </table>
-              {closedTradesForTable.length === 0 && <EmptyState icon={ScrollText} text={t('dash.no_trades')} />}
-            </div>
-          </div>
+          <SectionHead label={t('dash.open_positions')} count={paperPositions.length} />
+          {paperPositions.length === 0 ? (
+            <div className="px-4 py-3 text-2xs text-[var(--txt-muted)]">Нет открытых позиций. Вход — на закрытии дневного бара (00:00 UTC).</div>
+          ) : paperPositions.map((p, i) => <PosRow key={`${p.instId}_${i}`} p={p} />)}
 
+          <SectionHead label={t('dash.trades')} count={trendTrades.length} />
+          {trendTrades.length === 0 ? (
+            <div className="px-4 py-3 text-2xs text-[var(--txt-muted)]">История пуста.</div>
+          ) : trendTrades.slice(0, 8).map((tr, i) => (
+            <TradeRow key={`${tr.exit_ts}_${tr.coin}_${i}`} tr={tr} locale={locale} />
+          ))}
+
+          <div className="mt-2 flex flex-wrap items-center gap-x-3 gap-y-1 px-4 py-2 border-t border-[var(--border)]/60 text-2xs text-[var(--txt-muted)]">
+            <span>Данные: <span className="mono text-[var(--txt)]">{trendSource}</span></span>
+            {trendSince && <span>Форвард с <span className="mono text-[var(--txt)]">{trendSince}</span></span>}
+            <Link to="/bots" className="ml-auto text-[var(--info)] hover:underline">Открыть бота →</Link>
+          </div>
+          {trendStatus?.last_error && (
+            <div className="px-4 pb-2 text-[0.6rem] text-[var(--warn)] break-words">Ошибка: {trendStatus.last_error}</div>
+          )}
         </div>
 
-                {/* === RIGHT - Trend book + LIVE mirror === */}
-        <div className="dash-right-panel flex flex-col gap-3 min-h-0 right-panel overflow-y-auto">
-
-
-          <TrendDashPanel status={trendStatus} lastTrade={trendLastTrade} t={t} />
-
-          {/* ─── LIVE Mirror Panel ─── */}
-          {liveStatus?.connected && (
-            <div className="panel !border-[var(--profit)]/30 !bg-[var(--profit)]/5">
-              <div className="px-3 py-2 border-b border-[var(--border)] flex items-center gap-2">
-                <Wifi size={13} className="text-[var(--profit)]" />
-                <span className="text-xs font-bold text-[var(--txt)]">LIVE Mirror</span>
-                <span className="text-2xs px-1.5 py-0.5 rounded bg-[var(--profit)]/15 text-[var(--profit)] font-semibold">ON</span>
-              </div>
-              <div className="p-3 space-y-2 text-2xs">
-                <div className="grid grid-cols-4 gap-1.5">
-                  <div className="rounded-md bg-[var(--bg)] border border-[var(--border)] p-1.5">
-                    <div className="text-[var(--txt-muted)]">PnL</div>
-                    <div className={`mono font-semibold ${(liveStatus?.total_pnl ?? 0) >= 0 ? 'text-[var(--profit)]' : 'text-[var(--loss)]'}`}>
-                      {(liveStatus?.total_pnl ?? 0) >= 0 ? '+' : ''}{Number(liveStatus?.total_pnl ?? 0).toFixed(2)}
-                    </div>
-                  </div>
-                  <div className="rounded-md bg-[var(--bg)] border border-[var(--border)] p-1.5">
-                    <div className="text-[var(--txt-muted)]">Сделок</div>
-                    <div className="mono font-semibold">{liveStatus?.lifetime_trades ?? 0}</div>
-                  </div>
-                  <div className="rounded-md bg-[var(--bg)] border border-[var(--border)] p-1.5">
-                    <div className="text-[var(--txt-muted)]">WR</div>
-                    <div className="mono font-semibold">{liveStatus?.win_rate != null ? `${liveStatus.win_rate}%` : '-'}</div>
-                  </div>
-                  <div className="rounded-md bg-[var(--bg)] border border-[var(--border)] p-1.5">
-                    <div className="text-[var(--txt-muted)]">Equity</div>
-                    <div className="mono font-semibold">${Number(liveStatus?.equity ?? 0).toFixed(0)}</div>
-                  </div>
-                </div>
-                {(liveStatus?.open_positions || []).length > 0 && (
-                  <div className="space-y-1 mt-1">
-                    <div className="text-2xs text-[var(--txt-muted)] font-medium">LIVE позиции</div>
-                    {liveStatus.open_positions.map((p, i) => {
-                      const isLong = p.side !== 'short'
-                      return (
-                        <div key={i} className="flex items-center justify-between gap-2 p-1.5 rounded bg-[var(--bg)]">
-                          <div className="flex items-center gap-1.5">
-                            <span className={`px-1 py-0.5 rounded font-bold ${isLong ? 'bg-[var(--profit-dim)] text-[var(--profit)]' : 'bg-[var(--loss-dim)] text-[var(--loss)]'}`}>{isLong ? 'L' : 'S'}</span>
-                            <span className="text-[var(--txt)] font-medium">{p.coin}</span>
-                          </div>
-                          <div className="flex items-center gap-2">
-                            <span className="mono text-[0.6rem] text-[var(--txt-muted)]">вх {Number(p.entry_price).toFixed(4)}</span>
-                            <span className="mono text-[0.6rem] text-[var(--txt-muted)]">SL {Number(p.stop_price).toFixed(4)}</span>
-                          </div>
-                        </div>
-                      )
-                    })}
-                  </div>
+        {/* LIVE Mirror · OKX */}
+        <div className="panel flex flex-col !border-[var(--profit)]/30">
+          <div className="flex items-start gap-3 px-4 py-3">
+            <Wifi size={16} className="text-[var(--profit)] mt-0.5 flex-shrink-0" />
+            <div className="min-w-0 flex-1">
+              <div className="flex items-center gap-2 flex-wrap">
+                <span className="font-bold text-sm text-[var(--txt)]">LIVE Mirror</span>
+                <span className="badge badge-live">OKX</span>
+                {liveConnected ? (
+                  <span className={`inline-flex items-center gap-1 text-2xs ${mirrorArmed ? 'text-[var(--profit)]' : 'text-[var(--txt-muted)]'}`}>
+                    <span className={`w-1.5 h-1.5 rounded-full ${mirrorArmed ? 'bg-[var(--profit)]' : 'bg-[var(--txt-muted)]'}`} />
+                    {mirrorArmed ? 'ARMED' : 'SAFE'}
+                  </span>
+                ) : (
+                  <span className="text-2xs text-[var(--txt-muted)]">не подключён</span>
+                )}
+                {liveConnected && !mirrorClientReady && (
+                  <span className="text-2xs text-[var(--warn)]">клиент не готов</span>
                 )}
               </div>
-            </div>
-          )}
-
-          {!liveStatus?.connected && liveStatus && (
-            <div className="panel border-dashed border-[var(--border)] bg-transparent">
-              <div className="px-3 py-2 flex items-center gap-2">
-                <WifiOff size={13} className="text-[var(--txt-muted)]" />
-                <span className="text-xs text-[var(--txt-muted)]">LIVE Mirror отключён</span>
+              <div className="mt-1 flex flex-wrap gap-x-3 gap-y-0.5 text-2xs text-[var(--txt-muted)] mono">
+                <span>сделок <span className="text-[var(--txt)]">{liveStatus?.lifetime_trades ?? 0}</span></span>
+                <span>WR <span className="text-[var(--txt)]">{liveStatus?.win_rate != null ? `${liveStatus.win_rate}%` : '—'}</span></span>
+                <span>сессия <span className={liveToday >= 0 ? 'text-[var(--profit)]' : 'text-[var(--loss)]'}>{liveToday >= 0 ? '+' : '−'}{Math.abs(liveToday).toFixed(2)}</span></span>
+                <span>uPnL <span className={liveUnreal >= 0 ? 'text-[var(--profit)]' : 'text-[var(--loss)]'}>{liveUnreal >= 0 ? '+' : '−'}{Math.abs(liveUnreal).toFixed(2)}</span></span>
               </div>
             </div>
+            <div className="text-right flex-shrink-0">
+              <div className="mono text-xl font-bold leading-tight text-[var(--txt)]">
+                {liveConnected ? `$${Number(liveEquity).toLocaleString(undefined, { maximumFractionDigits: 0 })}` : '—'}
+              </div>
+              <div className={`mono text-2xs ${liveTotal >= 0 ? 'text-[var(--profit)]' : 'text-[var(--loss)]'}`}>
+                {liveConnected ? `${liveTotal >= 0 ? '+' : '−'}$${Math.abs(liveTotal).toFixed(2)}` : '—'}
+              </div>
+            </div>
+          </div>
+
+          <SectionHead label={t('dash.open_positions')} count={mirrorPositions.length} />
+          {mirrorPositions.length === 0 ? (
+            <div className="px-4 py-3 text-2xs text-[var(--txt-muted)]">Зеркало не держит позиций. Оно повторяет входы книги после их появления.</div>
+          ) : mirrorPositions.map((p, i) => <PosRow key={`${p.instId}_${i}`} p={p} />)}
+
+          <SectionHead label={t('dash.trades')} count={mirrorTrades.length} />
+          {mirrorTrades.length === 0 ? (
+            <div className="px-4 py-3 text-2xs text-[var(--txt-muted)]">Зеркало ещё не закрывало сделок.</div>
+          ) : mirrorTrades.slice(0, 8).map((tr, i) => (
+            <TradeRow key={`${tr.ts}_${tr.coin}_${i}`} tr={tr} kind="live" locale={locale} />
+          ))}
+
+          <div className="mt-2 flex flex-wrap items-center gap-x-3 gap-y-1 px-4 py-2 border-t border-[var(--border)]/60 text-2xs text-[var(--txt-muted)]">
+            <span>лимит <span className="mono text-[var(--txt)]">${mirrorMaxOrder.toFixed(0)}/ордер</span></span>
+            <span>всего <span className="mono text-[var(--txt)]">${mirrorMaxTotal.toFixed(0)}</span></span>
+            <span>день <span className="mono text-[var(--txt)]">{mirrorOrdersToday}/{mirrorDailyCap || '—'}</span></span>
+            {Number(mirror.open_notional) > 0 && (
+              <span>занято <span className="mono text-[var(--txt)]">${Number(mirror.open_notional).toFixed(0)}</span></span>
+            )}
+            <Link to="/bots" className="ml-auto text-[var(--info)] hover:underline">Открыть бота →</Link>
+          </div>
+          {(mirror.live_error || mirror.last_error) && (
+            <div className="px-4 pb-2 text-[0.6rem] text-[var(--warn)] break-words">
+              Ошибка: {mirror.live_error || mirror.last_error}
+            </div>
           )}
-
-
         </div>
       </div>
+
+      {/* === DEMO account - compact third card === */}
+      <div className="panel flex-shrink-0">
+        <div className="flex items-center gap-2 px-3 py-2 border-b border-[var(--border)]/60">
+          <Wallet size={13} className="text-[var(--txt-muted)]" />
+          <span className="text-xs font-semibold text-[var(--txt)]">DEMO счёт</span>
+          <span className="badge badge-demo">DEMO</span>
+          <span className="text-2xs mono text-[var(--txt-muted)]">{demoPositions.length} поз.</span>
+          {demoPositions.length > 0 && (
+            <button
+              type="button"
+              onClick={() => handleCloseAll('demo')}
+              disabled={closingAll === 'demo'}
+              className="ml-auto text-[0.6rem] px-2 py-0.5 rounded bg-[var(--warn-dim)] text-[var(--warn)] hover:bg-[var(--warn)]/20 transition disabled:opacity-50"
+            >
+              {closingAll === 'demo' ? '…' : 'Закрыть все DEMO'}
+            </button>
+          )}
+        </div>
+        {loading && demoPositions.length === 0 ? (
+          <div className="px-3 py-3 text-2xs text-[var(--txt-muted)]">Загрузка…</div>
+        ) : demoPositions.length === 0 ? (
+          <div className="px-3 py-2 text-2xs text-[var(--txt-muted)]">Нет открытых демо-позиций.</div>
+        ) : (
+          demoPositions.map((p, i) => (
+            <PosRow key={`${p.instId}_${p.posSide}_${i}`} p={p} onClose={handleClosePosition} closingId={closing} />
+          ))
+        )}
+      </div>
+
     </div>
   )
 }
