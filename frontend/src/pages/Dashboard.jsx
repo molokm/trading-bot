@@ -117,7 +117,7 @@ function PosRow({ p, onClose, closingId, badge }) {
 }
 
 /** One closed trade inside an engine card. */
-function TradeRow({ tr, kind = 'paper', locale }) {
+function TradeRow({ tr, kind = 'paper', locale, preLive = false }) {
   const entry = Number(tr.entry ?? tr.entry_px ?? tr.entry_price ?? 0)
   const exit = Number(tr.exit ?? tr.price ?? tr.exit_px ?? tr.exit_price ?? 0)
   const pnl = Number(kind === 'live' ? (tr.pnl_net ?? tr.pnl ?? 0) : (tr.pnl ?? 0))
@@ -127,17 +127,25 @@ function TradeRow({ tr, kind = 'paper', locale }) {
   const chip = reasonChip(tr.reason)
   const r = Number(tr.r_multiple)
   return (
-    <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5 px-4 py-1.5 border-t border-[var(--border)]/40 text-2xs mono hover:bg-[var(--surface)]/40">
+    <div className={`flex flex-wrap items-center gap-x-3 gap-y-0.5 px-4 py-1.5 border-t border-[var(--border)]/40 text-2xs mono hover:bg-[var(--surface)]/40 ${preLive ? 'opacity-70' : ''}`}>
       <span className="w-16 text-[var(--txt-muted)]">{ts ? fmtTs(ts, locale) : '—'}</span>
       <span className="w-10 font-bold text-[var(--txt)]">{String(tr.coin || '').toUpperCase()}</span>
       <span className={`badge ${isLong ? 'badge-long' : 'badge-short'}`}>{isLong ? 'LONG' : 'SHORT'}</span>
+      {preLive && (
+        <span
+          className="badge border text-[var(--txt-muted)] bg-[var(--surface)] border-[var(--border)]"
+          title="До форвард-старта: прогон книги на истории, не форвард-рекорд"
+        >
+          БЭКТЕСТ
+        </span>
+      )}
       <span className="text-[var(--txt-muted)]">{priceStr(entry)} → <span className="text-[var(--txt)]">{priceStr(exit)}</span></span>
       {chip && <span className={`badge border ${chip.cls}`}>{chip.label}</span>}
       {Number.isFinite(r) && kind !== 'live' && (
         <span className="text-[var(--txt-muted)]">{r >= 0 ? '+' : ''}{r.toFixed(1)}R</span>
       )}
       <span className={`ml-auto font-bold ${pnl >= 0 ? 'text-[var(--profit)]' : 'text-[var(--loss)]'}`}>
-        {kind === 'live' && '≈'}{pnl >= 0 ? '+' : ''}${Math.abs(pnl).toFixed(2)}
+        {kind === 'live' && '≈'}{pnl >= 0 ? '+' : '−'}${Math.abs(pnl).toFixed(2)}
       </span>
     </div>
   )
@@ -644,9 +652,18 @@ export default function Dashboard({ health, connected, isGuest, isAdmin }) {
   const trendGate = trendStatus?.regime_symbol ? `${trendStatus.regime_symbol} ${trendStatus.regime_ma}d` : '—'
   const trendSource = trendStatus?.source === 'binance' ? 'Binance' : 'OKX'
   const trendSince = trendStatus?.live_since ? new Date(Number(trendStatus.live_since)).toLocaleDateString() : null
+  const trendSinceMs = Number(trendStatus?.live_since || 0)
+  const isPreLive = (tr) => {
+    if (!trendSinceMs) return false
+    const ms = Number(tr.exit_ts ?? tr.ts ?? 0)
+    return Number.isFinite(ms) && ms > 0 && ms < trendSinceMs
+  }
+  const paperHistory = trendTrades.slice(0, 10)
+  const paperBacktestCount = paperHistory.filter(isPreLive).length
   const trendCount = trendStatus?.trades ?? trendTrades.length
   const mirror = trendStatus?.mirror || {}
   const mirrorTrades = mirror.trades || []
+  const mirrorHistory = mirrorTrades.slice(0, 10)
   const mirrorArmed = !!mirror.live_enabled
   const mirrorClientReady = !!mirror.client_ready
   const mirrorMaxOrder = Number(mirror.max_notional ?? mirror.limits?.max_notional ?? 0)
@@ -879,11 +896,22 @@ export default function Dashboard({ health, connected, isGuest, isAdmin }) {
             </>
           )}
 
-          <SectionHead label={t('dash.trades')} count={trendTrades.length} />
-          {trendTrades.length === 0 ? (
+          <SectionHead
+            label={t('dash.trades')}
+            count={paperHistory.length}
+            right={paperBacktestCount > 0 ? (
+              <span
+                className="text-[0.6rem] text-[var(--txt-muted)]"
+                title="Эти сделки книга сделала при прогоне на истории до форвард-старта"
+              >
+                {paperBacktestCount} до форварда
+              </span>
+            ) : null}
+          />
+          {paperHistory.length === 0 ? (
             <div className="px-4 py-3 text-2xs text-[var(--txt-muted)]">История пуста.</div>
-          ) : trendTrades.slice(0, 8).map((tr, i) => (
-            <TradeRow key={`${tr.exit_ts}_${tr.coin}_${i}`} tr={tr} locale={locale} />
+          ) : paperHistory.map((tr, i) => (
+            <TradeRow key={`${tr.exit_ts}_${tr.coin}_${i}`} tr={tr} locale={locale} preLive={isPreLive(tr)} />
           ))}
 
           <div className="mt-2 flex flex-wrap items-center gap-x-3 gap-y-1 px-4 py-2 border-t border-[var(--border)]/60 text-2xs text-[var(--txt-muted)]">
@@ -938,10 +966,10 @@ export default function Dashboard({ health, connected, isGuest, isAdmin }) {
             <div className="px-4 py-3 text-2xs text-[var(--txt-muted)]">Зеркало не держит позиций. Оно повторяет входы книги после их появления.</div>
           ) : mirrorPositions.map((p, i) => <PosRow key={`${p.instId}_${i}`} p={p} />)}
 
-          <SectionHead label={t('dash.trades')} count={mirrorTrades.length} />
-          {mirrorTrades.length === 0 ? (
+          <SectionHead label={t('dash.trades')} count={mirrorHistory.length} />
+          {mirrorHistory.length === 0 ? (
             <div className="px-4 py-3 text-2xs text-[var(--txt-muted)]">Зеркало ещё не закрывало сделок.</div>
-          ) : mirrorTrades.slice(0, 8).map((tr, i) => (
+          ) : mirrorHistory.map((tr, i) => (
             <TradeRow key={`${tr.ts}_${tr.coin}_${i}`} tr={tr} kind="live" locale={locale} />
           ))}
 
