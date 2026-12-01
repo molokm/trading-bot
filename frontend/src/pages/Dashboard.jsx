@@ -1,6 +1,6 @@
 import React, { useState, useEffect, useMemo, useRef } from 'react'
 import {
-  Wallet, TrendingUp, Activity, XCircle,
+  TrendingUp, Activity, XCircle,
   Clock, RefreshCw, ShieldAlert, Wifi,
 } from 'lucide-react'
 import { api, invalidateCache } from '../services/api'
@@ -54,18 +54,19 @@ function priceStr(v) {
   return `$${n.toLocaleString(undefined, { maximumFractionDigits: n >= 1 ? 4 : 6 })}`
 }
 
-function SectionHead({ label, count }) {
+function SectionHead({ label, count, right }) {
   return (
     <div className="flex items-center gap-2 px-4 pt-3 pb-1.5">
       <span className="text-[0.62rem] font-semibold uppercase tracking-wider text-[var(--txt-muted)]">{label}</span>
       {count != null && <span className="text-2xs mono text-[var(--txt-muted)]">{count}</span>}
       <span className="h-px flex-1 bg-[var(--border)]/70" />
+      {right}
     </div>
   )
 }
 
 /** One open position inside an engine card (paper or live). */
-function PosRow({ p, onClose, closingId }) {
+function PosRow({ p, onClose, closingId, badge }) {
   const isLong = String(p.posSide || 'long').toLowerCase() !== 'short'
   const coin = String(p.coin || p.instId || '').replace('-USDT-SWAP', '').replace('-USD-SWAP', '')
   const size = parseFloat(p.pos || 0)
@@ -84,6 +85,7 @@ function PosRow({ p, onClose, closingId }) {
     <div className="flex flex-wrap items-center gap-x-3 gap-y-1 px-4 py-1.5 border-t border-[var(--border)]/40 text-2xs mono hover:bg-[var(--surface)]/40">
       <span className="w-10 font-bold text-[var(--txt)]">{coin}</span>
       <span className={`badge ${isLong ? 'badge-long' : 'badge-short'}`}>{isLong ? 'LONG' : 'SHORT'}</span>
+      {badge && <span className="badge badge-demo">{badge}</span>}
       {p.trend_live && <span className="badge badge-ai">TREND</span>}
       <span className="text-[var(--txt-muted)]">разм <span className="text-[var(--txt)]">{sizeStr}</span></span>
       {notional > 0 && (
@@ -842,8 +844,40 @@ export default function Dashboard({ health, connected, isGuest, isAdmin }) {
 
           <SectionHead label={t('dash.open_positions')} count={paperPositions.length} />
           {paperPositions.length === 0 ? (
-            <div className="px-4 py-3 text-2xs text-[var(--txt-muted)]">Нет открытых позиций. Вход — на закрытии дневного бара (00:00 UTC).</div>
+            <div className="px-4 py-3 text-2xs text-[var(--txt-muted)]">
+              {loading ? 'Загрузка…' : 'Нет открытых позиций. Вход — на закрытии дневного бара (00:00 UTC).'}
+            </div>
           ) : paperPositions.map((p, i) => <PosRow key={`${p.instId}_${i}`} p={p} />)}
+
+          {/* OKX demo account: same "no real money" family, different ledger.
+              Hidden while empty - nothing trades there right now. */}
+          {demoPositions.length > 0 && (
+            <>
+              <SectionHead
+                label="OKX DEMO"
+                count={demoPositions.length}
+                right={(
+                  <button
+                    type="button"
+                    onClick={() => handleCloseAll('demo')}
+                    disabled={closingAll === 'demo'}
+                    className="text-[0.6rem] px-2 py-0.5 rounded bg-[var(--warn-dim)] text-[var(--warn)] hover:bg-[var(--warn)]/20 transition disabled:opacity-50"
+                  >
+                    {closingAll === 'demo' ? '…' : 'Закрыть все'}
+                  </button>
+                )}
+              />
+              {demoPositions.map((p, i) => (
+                <PosRow
+                  key={`${p.instId}_${p.posSide}_${i}`}
+                  p={p}
+                  onClose={handleClosePosition}
+                  closingId={closing}
+                  badge="DEMO"
+                />
+              ))}
+            </>
+          )}
 
           <SectionHead label={t('dash.trades')} count={trendTrades.length} />
           {trendTrades.length === 0 ? (
@@ -926,35 +960,6 @@ export default function Dashboard({ health, connected, isGuest, isAdmin }) {
             </div>
           )}
         </div>
-      </div>
-
-      {/* === DEMO account - compact third card === */}
-      <div className="panel flex-shrink-0">
-        <div className="flex items-center gap-2 px-3 py-2 border-b border-[var(--border)]/60">
-          <Wallet size={13} className="text-[var(--txt-muted)]" />
-          <span className="text-xs font-semibold text-[var(--txt)]">DEMO счёт</span>
-          <span className="badge badge-demo">DEMO</span>
-          <span className="text-2xs mono text-[var(--txt-muted)]">{demoPositions.length} поз.</span>
-          {demoPositions.length > 0 && (
-            <button
-              type="button"
-              onClick={() => handleCloseAll('demo')}
-              disabled={closingAll === 'demo'}
-              className="ml-auto text-[0.6rem] px-2 py-0.5 rounded bg-[var(--warn-dim)] text-[var(--warn)] hover:bg-[var(--warn)]/20 transition disabled:opacity-50"
-            >
-              {closingAll === 'demo' ? '…' : 'Закрыть все DEMO'}
-            </button>
-          )}
-        </div>
-        {loading && demoPositions.length === 0 ? (
-          <div className="px-3 py-3 text-2xs text-[var(--txt-muted)]">Загрузка…</div>
-        ) : demoPositions.length === 0 ? (
-          <div className="px-3 py-2 text-2xs text-[var(--txt-muted)]">Нет открытых демо-позиций.</div>
-        ) : (
-          demoPositions.map((p, i) => (
-            <PosRow key={`${p.instId}_${p.posSide}_${i}`} p={p} onClose={handleClosePosition} closingId={closing} />
-          ))
-        )}
       </div>
 
     </div>
