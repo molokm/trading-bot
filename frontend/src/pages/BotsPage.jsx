@@ -1,247 +1,12 @@
-import React, { useState, useEffect, useCallback, useRef, useMemo, forwardRef } from 'react'
-import {
-  Play, Square, Edit3, TrendingUp, Zap, Clock, RotateCcw,
-  ShieldCheck, BadgeCheck, CheckCircle2, Award, FlaskConical
+import React, { useState, useEffect, useCallback } from 'react'
+import { TrendingUp, Clock, RotateCcw, ShieldCheck, ShieldAlert,
+  AlertTriangle, Link, Unlink, Wifi, WifiOff
 } from 'lucide-react'
 import { api } from '../services/api'
-import { SliderPanel, Tip, StatusBadge, ConfirmDialog, getStrategyDesc, Loader } from '../components/ui'
+import { StatusBadge, ConfirmDialog, Loader } from '../components/ui'
 import { useTranslation } from '../hooks/useTranslation'
 
-const SYMBOL_OPTIONS = ['BTC', 'ETH', 'BNB', 'XRP', 'SOL', 'DOGE', 'ADA', 'TRX', 'AVAX', 'LTC']
-
-/** Coins the validation bot trades (MACD+Donchian universe, 10 coins like Momentum/Impulse) */
-const VALIDATION_SYMBOL_OPTIONS = ['BTC', 'ETH', 'BNB', 'XRP', 'SOL', 'DOGE', 'ADA', 'TRX', 'AVAX', 'LTC']
-
-/** Params that map 1:1 to RotationConfig on the backend */
-const ROTATION_PARAMS = [
-  'capital', 'top_k', 'risk_per_trade', 'poll_interval_sec',
-  'breakeven_pct', 'partial_tp_pct', 'partial_tp_ratio',
-  'trail_atr_mult', 'adx_min', 'min_hold_days', 'max_leverage',
-]
-
-const PARAM_BASE = {
-  capital:            { min: 500, max: 100000, step: 500, unit: '$' },
-  top_k:              { min: 1, max: 4, step: 1, unit: '' },
-  risk_per_trade:     { min: 0.5, max: 20, step: 0.5, unit: '%', asPercent: true },
-  poll_interval_sec:  { min: 60, max: 900, step: 60, unitKey: 'bots.param.poll_interval_sec.unit', unit: 's' },
-  breakeven_pct:      { min: 0.5, max: 10, step: 0.5, unit: '%', asPercent: true },
-  partial_tp_pct:     { min: 1, max: 20, step: 0.5, unit: '%', asPercent: true },
-  partial_tp_ratio:   { min: 20, max: 100, step: 5, unit: '%', asPercent: true },
-  trail_atr_mult:     { min: 0.2, max: 2, step: 0.1, unit: '×ATR' },
-  adx_min:            { min: 10, max: 40, step: 1, unit: '' },
-  min_hold_days:      { min: 1, max: 14, step: 1, unit: 'd' },
-  max_leverage:       { min: 1, max: 5, step: 0.5, unit: 'x' },
-}
-
-const DEFAULT_MOM_CONFIG = {
-  capital: 10000, top_k: 2, risk_per_trade: 0.14, poll_interval_sec: 300,
-  breakeven_pct: 0.05, partial_tp_pct: 0.08, partial_tp_ratio: 0.5,
-  trail_atr_mult: 0.2, adx_min: 29, min_hold_days: 11, max_leverage: 2,
-}
-
-/** Params that map 1:1 to ImpulseConfig on the backend */
-const IMPULSE_PARAMS = [
-  'capital', 'top_k', 'risk_per_trade', 'poll_interval_sec',
-  'entry_roc', 'max_adds', 'cooldown_bars',
-  'sl_atr_mult', 'sl_atr_mult_short', 'trail_atr_mult', 'trail_atr_mult_short',
-  'tp1_atr', 'tp1_frac', 'tp2_atr', 'tp2_frac', 'max_hold_bars', 'max_leverage',
-]
-
-/** Impulse uses its own ranges (shares keys with momentum but different scale) */
-const IMPULSE_PARAM_BASE = {
-  ...PARAM_BASE,
-  entry_roc:            { min: 1, max: 8, step: 0.5, unit: '%' },
-  max_adds:             { min: 0, max: 4, step: 1, unit: '' },
-  cooldown_bars:        { min: 0, max: 15, step: 1, unit: 'd' },
-  sl_atr_mult:          { min: 2, max: 10, step: 0.5, unit: '×ATR' },
-  sl_atr_mult_short:    { min: 2, max: 10, step: 0.5, unit: '×ATR' },
-  trail_atr_mult:       { min: 3, max: 15, step: 0.5, unit: '×ATR' },
-  trail_atr_mult_short: { min: 3, max: 15, step: 0.5, unit: '×ATR' },
-  tp1_atr:              { min: 1, max: 6, step: 0.5, unit: '×ATR' },
-  tp1_frac:             { min: 10, max: 70, step: 5, unit: '%', asPercent: true },
-  tp2_atr:              { min: 3, max: 12, step: 0.5, unit: '×ATR' },
-  tp2_frac:             { min: 10, max: 70, step: 5, unit: '%', asPercent: true },
-  max_hold_bars:        { min: 5, max: 90, step: 1, unit: 'd' },
-  max_leverage:         { min: 1, max: 5, step: 0.5, unit: 'x' },
-}
-
-const DEFAULT_IMP_CONFIG = {
-  capital: 10000, top_k: 4, risk_per_trade: 0.10, poll_interval_sec: 300,
-  entry_roc: 4.0, max_adds: 2, cooldown_bars: 5,
-  sl_atr_mult: 5.0, sl_atr_mult_short: 5.0,
-  trail_atr_mult: 8.0, trail_atr_mult_short: 8.0,
-  tp1_atr: 2.0, tp1_frac: 0.3, tp2_atr: 6.0, tp2_frac: 0.3,
-  max_hold_bars: 30, max_leverage: 3.0,
-}
-
-/** Params the validation bot accepts via /api/validation/start */
-const VALIDATION_PARAMS = [
-  'capital', 'top_k', 'risk_per_trade', 'poll_interval_sec',
-  'donchian_n', 'tp_pct', 'tp_ratio', 'tp2_pct', 'be_pct',
-  'chandelier_atr', 'max_hold_days', 'max_leverage', 'allocation_pct',
-]
-
-/** Validation ranges (MACD+Donchian) on a small budget */
-const VALIDATION_PARAM_BASE = {
-  ...PARAM_BASE,
-  capital:          { min: 50, max: 5000, step: 50, unit: '$' },
-  top_k:            { min: 1, max: 4, step: 1, unit: '' },
-  risk_per_trade:   { min: 1, max: 30, step: 1, unit: '%', asPercent: true },
-  donchian_n:       { min: 5, max: 30, step: 1, unit: 'd' },
-  tp_pct:           { min: 2, max: 20, step: 0.5, unit: '%', asPercent: true },
-  tp_ratio:         { min: 10, max: 60, step: 5, unit: '%', asPercent: true },
-  tp2_pct:          { min: 3, max: 30, step: 0.5, unit: '%', asPercent: true },
-  be_pct:           { min: 0.5, max: 10, step: 0.5, unit: '%', asPercent: true },
-  chandelier_atr:   { min: 2, max: 8, step: 0.5, unit: '×ATR' },
-  max_hold_days:    { min: 1, max: 10, step: 1, unit: 'd' },
-  max_leverage:     { min: 1, max: 3, step: 0.5, unit: 'x' },
-  allocation_pct:   { min: 5, max: 100, step: 5, unit: '%', asPercent: true },
-}
-
-const DEFAULT_VAL_CONFIG = {
-  capital: 300, top_k: 4, risk_per_trade: 0.14, poll_interval_sec: 300,
-  donchian_n: 15, tp_pct: 0.08, tp_ratio: 0.3, tp2_pct: 0.10,
-  be_pct: 0.015, chandelier_atr: 4.0, max_hold_days: 3, max_leverage: 1,
-  allocation_pct: 0.15,
-}
-
-// Независимый бэктест (Backtrader, нативные 1D OKX) — по каждой стратегии
-const MOM_BACKTEST = {
-  years: [
-    { year: '2023', ret: '+34.0%' },
-    { year: '2024', ret: '+41.4%' },
-    { year: '2025', ret: '+14.3%' },
-    { year: '2026', ret: '+113.6%' },
-  ],
-  summary: { cagr: '59.8%', dd: '51.8%' },
-}
-const IMP_BACKTEST = {
-  years: [
-    { year: '2023', ret: '+108.9%' },
-    { year: '2024', ret: '+102.1%' },
-    { year: '2025', ret: '-6.3%' },
-    { year: '2026', ret: '+25.7%' },
-  ],
-  summary: { cagr: '63.5%', dd: '36.5%' },
-}
-const VAL_BACKTEST = {
-  years: [
-    { year: '2023', ret: '+62.0%' },
-    { year: '2024', ret: '+120.3%' },
-    { year: '2025', ret: '-28.6%' },
-    { year: '2026', ret: '-38.3%' },
-  ],
-  summary: { cagr: '17.7%', dd: '62.1%' },
-}
-
-function getParamMeta(t, base = PARAM_BASE) {
-  const result = {}
-  for (const key of Object.keys(base)) {
-    const b = base[key]
-    result[key] = {
-      ...b,
-      label: t(`bots.param.${key}.label`),
-      tip: t(`bots.param.${key}.tip`),
-      unit: b.unitKey ? t(b.unitKey) : b.unit,
-    }
-  }
-  return result
-}
-
-function toDisplay(raw, meta) {
-  if (raw == null || Number.isNaN(raw)) return meta.min
-  return meta.asPercent ? +(raw * 100).toFixed(2) : raw
-}
-
-function fromDisplay(display, meta) {
-  return meta.asPercent ? display / 100 : display
-}
-
-function BotSparkline({ botId, pnl }) {
-  const points = useMemo(() => {
-    // Deterministic shape from PnL only — no fake random walk
-    const base = [100, 100, 100, 100, 100, 100, 100, 100]
-    const end = pnl >= 0 ? 100 + Math.min(20, Math.abs(pnl) / 50) : 100 - Math.min(20, Math.abs(pnl) / 50)
-    for (let i = 1; i < 8; i++) {
-      base[i] = 100 + ((end - 100) * i) / 7
-    }
-    return base
-  }, [pnl])
-
-  const w = 80, h = 28, pad = 2
-  const min = Math.min(...points) * 0.98
-  const max = Math.max(...points) * 1.02
-  const range = max - min || 1
-  const xStep = (w - pad * 2) / (points.length - 1)
-  const coords = points.map((v, i) => ({
-    x: pad + i * xStep,
-    y: pad + (1 - (v - min) / range) * (h - pad * 2),
-  }))
-  const lineD = coords.map((c, i) => `${i === 0 ? 'M' : 'L'}${c.x.toFixed(1)},${c.y.toFixed(1)}`).join(' ')
-  const areaD = lineD + ` L${coords[coords.length - 1].x.toFixed(1)},${(h - pad).toFixed(1)} L${coords[0].x.toFixed(1)},${(h - pad).toFixed(1)} Z`
-  const color = pnl >= 0 ? 'var(--profit)' : 'var(--loss)'
-
-  return (
-    <svg width={w} height={h} className="block flex-shrink-0">
-      <defs>
-        <linearGradient id={`spk-${botId}`} x1="0" y1="0" x2="0" y2="1">
-          <stop offset="0%" stopColor={color} stopOpacity="0.3" />
-          <stop offset="100%" stopColor={color} stopOpacity="0.02" />
-        </linearGradient>
-      </defs>
-      <path d={areaD} fill={`url(#spk-${botId})`} />
-      <path d={lineD} fill="none" stroke={color} strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" />
-    </svg>
-  )
-}
-
-function BotRuntime({ startedAt, t }) {
-  const [now, setNow] = useState(Date.now())
-  useEffect(() => {
-    if (!startedAt) return
-    const id = setInterval(() => setNow(Date.now()), 30000)
-    return () => clearInterval(id)
-  }, [startedAt])
-  if (!startedAt) return null
-  const diffMs = now - startedAt
-  const totalMin = Math.floor(diffMs / 60000)
-  const h = Math.floor(totalMin / 60)
-  const m = totalMin % 60
-  let label
-  if (h === 0 && m === 0) label = t('bots.uptime_less_1m')
-  else if (h === 0) label = t('bots.uptime_minutes', { m })
-  else label = t('bots.uptime_hours', { h, m })
-  return (
-    <div className="flex items-center gap-1.5 text-2xs text-[var(--profit)]">
-      <Clock size={11} className="flex-shrink-0" />
-      <span>{label}</span>
-    </div>
-  )
-}
-
-function RiskMeter({ percentValue }) {
-  const { t } = useTranslation()
-  const pct = ((percentValue - 0.5) / 9.5) * 100
-  let color
-  if (pct <= 33) color = 'var(--profit)'
-  else if (pct <= 66) color = 'var(--warn)'
-  else color = 'var(--loss)'
-  let label
-  if (pct <= 33) label = t('bots.risk_low')
-  else if (pct <= 66) label = t('bots.risk_medium')
-  else label = t('bots.risk_high')
-  return (
-    <div className="mt-2">
-      <div className="flex items-center justify-between mb-1">
-        <span className="text-2xs text-[var(--txt-muted)]">{t('bots.risk_level')}</span>
-        <span className="text-2xs font-medium" style={{ color }}>{label}</span>
-      </div>
-      <div className="h-2 rounded-full bg-[var(--surface-overlay)] overflow-hidden">
-        <div className="h-full rounded-full transition-all duration-200" style={{ width: `${Math.max(pct, 2)}%`, background: color }} />
-      </div>
-    </div>
-  )
-}
+/** Daily trend portfolio + its optional LIVE mirror. Other bots are retired. */
 
 function PerfTile({ label, value, tone = 'neutral' }) {
   const color = tone === 'profit' ? 'text-[var(--profit)]' : tone === 'loss' ? 'text-[var(--loss)]' : 'text-[var(--txt)]'
@@ -253,136 +18,404 @@ function PerfTile({ label, value, tone = 'neutral' }) {
   )
 }
 
-function BotCard({
-  id, name, stratId, version, icon: Icon, accentDim, accentTxt,
-  statusMode, statusLabel, coins, description, tags = [],
-  tagline, backtest,
-  pnl, trades, winRate, sparklinePnl, startedAt,
-  openPositions = [], onToggle, onReset, onEdit,
-  isGuest, loading, t,
+function KV({ label, value, tone = 'default' }) {
+  const color = tone === 'profit' ? 'text-[var(--profit)]' : tone === 'muted' ? 'text-[var(--txt-muted)]' : 'text-[var(--txt)]'
+  return (
+    <div className="flex items-center justify-between gap-2">
+      <span className="text-[var(--txt-muted)]">{label}</span>
+      <span className={`mono font-semibold ${color}`}>{value}</span>
+    </div>
+  )
+}
+
+/** Plain-language description of the book, shown above its card. */
+function TrendHowItWorks() {
+  const steps = [
+    ['Вселенная', '45 ликвидных USDT-пар, дневные свечи UTC. Отдельная «полка» на монету, только лонги.'],
+    ['Гейт режима', 'BTC выше 200-дневной средней — новые входы разрешены; ниже — книга только выходит из позиций.'],
+    ['Вход', 'Закрытие выше максимума 40 дней (Donchian-40) → лонг по открытию следующего бара + 0.02% слиппеджа.'],
+    ['Выход', 'Закрытие ниже минимума 20 дней (по открытию следующего бара) или стоп Chandelier = пик закрытий − 5×ATR(14), который проверяется внутри дня.'],
+    ['Размер', 'Риск 0.32 счёта делится на 45 полок = 0.71% на сделку; notional = риск / расстояние до стопа, плечо ≤ 3×.'],
+    ['Издержки', '0.08%/сторона + 0.02% слиппедж + funding 0.005%/день; в исследовании консервативно 0.16%/сторона.'],
+    ['Ритм', 'Проверка раз в час, действие по закрытию дневного бара в 00:00 UTC.'],
+    ['LIVE-зеркало', 'Опционально копирует входы и выходы на OKX: ≤ $50 на ордер, ≤ $250 всего, 10 входов в день, 10 монет. Каждый вход сразу страхуется reduce-only стопом; если стоп не встал — вход закрывается.'],
+  ]
+  return (
+    <div className="panel p-4">
+      <div className="flex items-center gap-2 mb-3 flex-wrap">
+        <TrendingUp size={16} className="text-[var(--profit)]" />
+        <span className="text-sm font-bold text-[var(--txt)]">Как работает Daily Trend Portfolio</span>
+        <span className="text-2xs mono text-[var(--txt-muted)]">long-only Donchian · 1D</span>
+      </div>
+      <div className="grid grid-cols-1 sm:grid-cols-2 gap-x-6 gap-y-2">
+        {steps.map(([k, v]) => (
+          <div key={k} className="text-2xs leading-snug">
+            <span className="font-semibold text-[var(--txt)]">{k}. </span>
+            <span className="text-[var(--txt-muted)]">{v}</span>
+          </div>
+        ))}
+      </div>
+      <div className="mt-3 text-[0.6rem] text-[var(--txt-muted)] leading-snug">
+        Это не скальпинг и не сетка: книга держит позиции днями и неделями, не усредняет убыток и не открывает шорты.
+        Бумажный результат и LIVE-зеркало расходятся по цене исполнения, стопу и комиссии — сравнивать надо форму кривой и просадку, а не PnL до цента.
+      </div>
+    </div>
+  )
+}
+
+/** OKX LIVE connection used by the trend mirror. Places nothing by itself. */
+function LiveConnectionCard({
+  connected, liveStatus, loading,
+  liveKey, setLiveKey, liveSecret, setLiveSecret, livePass, setLivePass,
+  liveCapital, setLiveCapital, onConnect, onDisconnect, isGuest,
 }) {
-  const pnlStr = `$${pnl >= 0 ? '+' : ''}${Number(pnl || 0).toFixed(2)}`
+  const [showForm, setShowForm] = useState(false)
+  if (isGuest) return null
+
+  if (!connected) {
+    return (
+      <div className="panel flex flex-col border-dashed border-[var(--warn)]/40 bg-[var(--warn)]/5">
+        <div className="px-4 py-3 border-b border-[var(--border)]">
+          <div className="flex items-center gap-2">
+            <WifiOff size={14} className="text-[var(--warn)]" />
+            <span className="text-sm font-bold text-[var(--txt)]">LIVE-подключение OKX</span>
+            <span className="text-2xs px-1.5 py-0.5 rounded bg-[var(--warn)]/15 text-[var(--warn)] font-semibold">OFF</span>
+          </div>
+          <div className="text-2xs text-[var(--txt-muted)] mt-1">Нужно trend-зеркалу для реальных ордеров</div>
+        </div>
+        <div className="p-4 space-y-3">
+          {!showForm ? (
+            <button className="btn btn-primary btn-sm w-full" onClick={() => setShowForm(true)}>
+              <Link size={12} /> Подключить LIVE
+            </button>
+          ) : (
+            <div className="space-y-2">
+              <input type="text" placeholder="API Key" value={liveKey}
+                onChange={e => setLiveKey(e.target.value)}
+                className="w-full px-2.5 py-1.5 rounded-lg bg-[var(--bg)] border border-[var(--border)] text-xs mono"
+              />
+              <input type="password" placeholder="Secret Key" value={liveSecret}
+                onChange={e => setLiveSecret(e.target.value)}
+                className="w-full px-2.5 py-1.5 rounded-lg bg-[var(--bg)] border border-[var(--border)] text-xs mono"
+              />
+              <input type="password" placeholder="Passphrase" value={livePass}
+                onChange={e => setLivePass(e.target.value)}
+                className="w-full px-2.5 py-1.5 rounded-lg bg-[var(--bg)] border border-[var(--border)] text-xs mono"
+              />
+              <input type="number" min="10" step="1" placeholder="Лимит LIVE, USDT (мин. 10)"
+                value={liveCapital}
+                onChange={e => setLiveCapital(e.target.value)}
+                className="w-full px-2.5 py-1.5 rounded-lg bg-[var(--bg)] border border-[var(--border)] text-xs mono"
+              />
+              <div className="text-2xs text-[var(--txt-muted)]">Сумма, которую разрешено использовать на LIVE, а не весь счёт</div>
+              <div className="flex gap-1.5">
+                <button className="btn btn-ghost btn-sm flex-1" onClick={() => { setShowForm(false); setLiveKey(''); setLiveSecret(''); setLivePass(''); setLiveCapital('') }}>
+                  Отмена
+                </button>
+                <button className="btn btn-primary btn-sm flex-1"
+                  onClick={onConnect} disabled={loading || !liveKey || !liveSecret || !livePass || !(Number(liveCapital) >= 10)}>
+                  {loading ? <Loader /> : <><Link size={11} /> Подключить</>}
+                </button>
+              </div>
+              <div className="flex items-start gap-1.5 mt-1">
+                <AlertTriangle size={11} className="text-[var(--warn)] flex-shrink-0 mt-0.5" />
+                <span className="text-2xs text-[var(--txt-muted)] leading-snug">
+                  Ключ нужен с правами Read + Trade, без Withdrawal. Подключение само по себе не торгует:
+                  ордера отправляет только trend-зеркало после армирования.
+                </span>
+              </div>
+            </div>
+          )}
+        </div>
+      </div>
+    )
+  }
+
+  return (
+    <div className="panel flex flex-col border-[var(--profit)]/30 bg-[var(--profit)]/5">
+      <div className="px-4 py-3 border-b border-[var(--border)]">
+        <div className="flex items-center justify-between">
+          <div className="flex items-center gap-2">
+            <Wifi size={14} className="text-[var(--profit)]" />
+            <span className="text-sm font-bold text-[var(--txt)]">LIVE-подключение OKX</span>
+            <span className="text-2xs px-1.5 py-0.5 rounded bg-[var(--profit)]/15 text-[var(--profit)] font-semibold">ON</span>
+          </div>
+          <button className="btn btn-ghost btn-sm text-[var(--loss)]" onClick={onDisconnect} disabled={loading}>
+            {loading ? <Loader /> : <><Unlink size={11} /> Отключить</>}
+          </button>
+        </div>
+      </div>
+      <div className="p-4 space-y-2 text-2xs">
+        <KV label="Ключ Read" value={liveStatus?.key_read ? 'есть' : 'нет'} tone={liveStatus?.key_read ? 'profit' : 'loss'} />
+        <KV label="Ключ Trade" value={liveStatus?.key_trade ? 'есть' : 'нет'} tone={liveStatus?.key_trade ? 'profit' : 'loss'} />
+        <KV label="Права" value={liveStatus?.key_perm || '—'} />
+        <KV label="Лимит LIVE" value={`$${Number(liveStatus?.capital || 0).toFixed(0)}`} />
+        <div className="text-[0.6rem] text-[var(--txt-muted)] leading-snug pt-1">
+          Ключи хранятся в БД и используются только для ордеров trend-зеркала. Отключение снимает доступ,
+          открытые позиции при этом остаются под стопом на бирже.
+        </div>
+      </div>
+    </div>
+  )
+}
+
+function TrendPortfolioCard({ status, positions = [], trades = [], onRunCycle, onMirrorArm, onMirrorDisarm, mirrorBusy, loading, isGuest, t }) {
+  if (!status) return null
+  const configRejected = !!status.reason
+  const enabled = status.enabled !== false && !configRejected
+  const running = !!status.running
+  const eq = Number(status.equity ?? status.start_equity ?? 0)
+  const start = Number(status.start_equity ?? 0)
+  const retPct = status.return_pct != null ? Number(status.return_pct) : (start ? (eq / start - 1) * 100 : 0)
+  const pnl = Number(status.realized_pnl ?? (eq - start))
+  const tradeCount = status.trades ?? 0
+  const wr = status.win_rate_pct
+  const riskPct = status.risk_per_trade_pct
+  const gate = status.regime_symbol ? `${status.regime_symbol} · ${status.regime_ma}d` : 'выкл'
+  const venue = status.source === 'binance_vision'
+    ? 'Binance Vision · UTC'
+    : status.source === 'binance' ? 'Binance · UTC' : 'OKX · UTC+8'
+  const fallback = status.sources_used
+    ? Object.entries(status.sources_used).find(([v]) => v !== status.source)
+    : null
+  const lastBar = status.last_bar_ts ? new Date(Number(status.last_bar_ts)).toLocaleDateString() : '—'
+  const lastErr = status.last_error
+
   return (
     <div className="panel !overflow-visible flex flex-col transition-colors hover:border-[var(--border-hover)]">
-      {/* ─── Banner ─── */}
-      <div className={`relative px-4 py-3.5 border-b border-[var(--border)] bg-gradient-to-br ${accentDim} via-transparent to-transparent rounded-t-[var(--radius-lg)]`}>
+      <div className="relative px-4 py-3.5 border-b border-[var(--border)] bg-gradient-to-br from-[var(--profit-dim)] via-transparent to-transparent rounded-t-[var(--radius-lg)]">
         <div className="flex items-center justify-between">
           <div className="flex items-center gap-3">
             <div className="w-11 h-11 rounded-xl bg-[var(--bg)]/70 ring-1 ring-[var(--border)] flex items-center justify-center shadow-sm">
-              <Icon size={22} className={accentTxt} />
+              <TrendingUp size={22} className="text-[var(--profit)]" />
             </div>
             <div>
-              <div className="flex items-center gap-2">
-                <span className="text-base font-bold text-[var(--txt)]">{name}</span>
-                {version && (
-                  <span className="text-[0.6rem] font-bold mono px-1.5 py-0.5 rounded-md bg-[var(--info)]/15 text-[var(--info)]">{version}</span>
-                )}
+              <div className="flex items-center gap-2 flex-wrap">
+                <span className="text-base font-bold text-[var(--txt)]">Daily Trend Portfolio</span>
+                <span className="text-[0.6rem] font-bold mono px-1.5 py-0.5 rounded-md bg-[var(--info)]/15 text-[var(--info)]">1D</span>
+                <span className="text-[0.6rem] font-bold mono px-1.5 py-0.5 rounded-md bg-amber-500/15 text-amber-400">PAPER</span>
               </div>
-              <div className="text-2xs text-[var(--txt-muted)] mono">{stratId}</div>
+              <div className="text-2xs text-[var(--txt-muted)] mono">trend_portfolio · long-only Donchian</div>
             </div>
           </div>
-          <StatusBadge mode={statusMode} label={statusLabel} />
+          <StatusBadge
+            mode={running ? 'live' : 'stopped'}
+            label={configRejected ? 'ошибка конфига' : !enabled ? 'выключен' : running ? t('bots.status_running') : t('bots.status_stopped')}
+          />
         </div>
       </div>
 
-      {/* ─── Body ─── */}
       <div className="p-4 space-y-4 flex flex-col flex-1">
-        {/* Assets */}
-        <div className="flex items-center gap-1.5 flex-wrap">
-          <span className="text-2xs text-[var(--txt-muted)]">{t('bots.assets')}:</span>
-          {coins.map(s => (
-            <span key={s} className={`px-2 py-0.5 rounded-md text-2xs font-semibold ${accentDim} ${accentTxt}`}>{s}/USDT</span>
-          ))}
-        </div>
+        {configRejected && (
+          <div className="flex items-center gap-2 text-2xs text-[var(--loss)]">
+            <AlertTriangle size={12} />
+            <span>Конфиг отклонён: {status.reason}</span>
+          </div>
+        )}
 
-        {/* ─── Работоспособность ─── */}
+        {!configRejected && !enabled && (
+          <div className="text-2xs text-[var(--txt-muted)] leading-snug p-2 rounded-lg bg-[var(--bg)] ring-1 ring-[var(--border)]/60">
+            Модуль выключен (<span className="mono">TREND_PORTFOLIO_ENABLE=0</span>). Кнопки старта здесь нет — бот запускается только переменной окружения на сервере, чтобы его нельзя было включить случайно.
+          </div>
+        )}
+
         <div>
           <div className="flex items-center justify-between mb-2">
-            <span className="text-2xs font-semibold text-[var(--txt-muted)] uppercase tracking-wider">{t('bots.perf_title')}</span>
-            {statusMode === 'live' && <BotRuntime startedAt={startedAt} t={t} />}
+            <span className="text-2xs font-semibold text-[var(--txt-muted)] uppercase tracking-wider">Бумажный результат</span>
+            {running && (
+              <div className="flex items-center gap-1.5 text-2xs text-[var(--txt-muted)]">
+                <Clock size={11} /><span>бары до {lastBar}</span>
+              </div>
+            )}
           </div>
           <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
-            <PerfTile label={t('bots.total_pnl')} value={pnlStr} tone={pnl >= 0 ? 'profit' : 'loss'} />
-            <PerfTile label={t('bots.trades_count')} value={trades} />
-            <PerfTile label={t('bots.win_rate')} value={winRate != null ? `${winRate}%` : '—'} />
-            <PerfTile label={t('bots.open_count')} value={openPositions.length} />
+            <PerfTile label="Капитал" value={`$${eq.toFixed(2)}`} tone={pnl >= 0 ? 'profit' : 'loss'} />
+            <PerfTile label="Доход" value={`${retPct >= 0 ? '+' : ''}${retPct.toFixed(2)}%`} tone={retPct >= 0 ? 'profit' : 'loss'} />
+            <PerfTile label="Сделок" value={tradeCount} />
+            <PerfTile label="Win rate" value={wr != null ? `${wr}%` : '—'} />
           </div>
+          {running && status.live_since > 0 && (
+            <div className="flex items-center justify-between gap-2 mt-2 text-2xs text-[var(--txt-muted)]">
+              <span>Форвард с {new Date(Number(status.live_since)).toLocaleDateString()}</span>
+              <span className={`mono font-semibold ${Number(status.forward_return_pct) >= 0 ? 'text-[var(--profit)]' : 'text-[var(--loss)]'}`}>
+                {status.forward_days} дн · {Number(status.forward_return_pct) >= 0 ? '+' : ''}{status.forward_return_pct}%
+              </span>
+            </div>
+          )}
         </div>
 
-        {/* Open positions */}
-        {openPositions.length > 0 && (
+        <div className="grid grid-cols-2 gap-x-4 gap-y-1.5">
+          <KV label="Вселенная" value={status.stale_coins ? `${(status.universe_size ?? 0) - status.stale_coins} из ${status.universe_size}` : `${status.universe_size ?? '—'} монет`} />
+          <KV label="Риск/сделку" value={riskPct != null ? `${Number(riskPct).toFixed(2)}%` : '—'} />
+          <KV label="Вход / выход" value={`${status.entry_lookback}/${status.exit_lookback} дн`} />
+          <KV label="Трейл" value={`${status.chandelier_mult}×ATR`} />
+          <KV label="Гейт режима" value={gate} tone={status.regime_symbol ? 'profit' : 'muted'} />
+          <KV label="Позиций" value={positions.length} />
+          <KV
+            label="Данные"
+            value={venue}
+            tone={status.source !== 'okx' ? 'profit' : 'muted'}
+          />
+          <KV
+            label="Фолбэк"
+            value={fallback ? `${fallback[0]} · ${fallback[1]}` : '—'}
+            tone={fallback ? 'loss' : 'muted'}
+          />
+        </div>
+
+        {status.mirror && status.mirror.mode !== 'off' && (
+          <div className="rounded-lg bg-[var(--bg)] ring-1 ring-[var(--border)]/60 p-2 space-y-1.5">
+            <div className="flex items-center justify-between gap-2 text-2xs">
+              <span className="font-semibold text-[var(--txt-muted)] uppercase tracking-wider">
+                Зеркало · {status.mirror.mode}
+              </span>
+              <span className={`mono ${status.mirror.mode === 'live' ? (status.mirror.live_enabled ? 'text-[var(--loss)] font-bold' : 'text-amber-400') : 'text-[var(--info)]'}`}>
+                {status.mirror.mode === 'live'
+                  ? (status.mirror.live_enabled ? 'РЕАЛЬНЫЕ ОРДЕРА' : 'live не армирован')
+                  : 'ордера не отправляются'}
+              </span>
+            </div>
+            <div className="grid grid-cols-2 gap-x-4 gap-y-1">
+              <KV
+                label="OKX-инструменты"
+                value={`${status.mirror.instruments ?? 0} из ${status.mirror.universe ?? 0}`}
+                tone={(status.mirror.instruments ?? 0) < (status.mirror.universe ?? 0) ? 'loss' : 'profit'}
+              />
+              <KV label="Планов" value={`${status.mirror.opens ?? 0} откр · ${status.mirror.closes ?? 0} закр`} />
+              <KV
+                label="Пропусков"
+                value={status.mirror.skips ?? 0}
+                tone={status.mirror.skips ? 'loss' : 'muted'}
+              />
+              <KV label="Зеркальный notional" value={`$${Number(status.mirror.open_notional || 0).toFixed(0)}`} />
+            </div>
+            {status.mirror.mode === 'live' && (
+              <div className="text-[0.6rem] mono text-[var(--txt-muted)]">
+                монеты: {(status.mirror.coins || []).join(', ') || '—'} · ордеров сегодня{' '}
+                {status.mirror.orders_today ?? 0}/{status.mirror.daily_cap ?? 0}
+                {status.mirror.client_ready ? ' · клиент готов' : ' · клиент ещё не проверялся'}
+              </div>
+            )}
+            {status.mirror.mode === 'live' && !isGuest && (
+              <div className="pt-0.5">
+                {status.mirror.live_enabled ? (
+                  <button
+                    className="btn btn-ghost btn-sm w-full text-[var(--loss)]"
+                    onClick={onMirrorDisarm}
+                    disabled={mirrorBusy}
+                  >
+                    {mirrorBusy ? <Loader /> : <><ShieldCheck size={11} /> Снять арминг live</>}
+                  </button>
+                ) : (
+                  <button
+                    className="btn btn-ghost btn-sm w-full text-[var(--loss)]"
+                    onClick={onMirrorArm}
+                    disabled={mirrorBusy}
+                    title={status.mirror.client_ready ? 'Отправит реальные ордера после подтверждения' : 'LIVE-клиент ещё не проверялся — арминг это не блокирует, входы без клиента отклоняются'}
+                  >
+                    {mirrorBusy ? <Loader /> : <><ShieldAlert size={11} /> Армировать live</>}
+                  </button>
+                )}
+              </div>
+            )}
+            {status.mirror.orders?.[0] && (
+              <div className="text-[0.6rem] mono text-[var(--txt-muted)] truncate">
+                последний план: {status.mirror.orders[0].kind} {status.mirror.orders[0].coin} ·{' '}
+                {status.mirror.orders[0].inst_id} · {status.mirror.orders[0].side}{' '}
+                {status.mirror.orders[0].sz} · ${status.mirror.orders[0].notional}
+              </div>
+            )}
+          </div>
+        )}
+
+        {positions.length > 0 && (
           <div className="space-y-1">
-            <div className="text-2xs text-[var(--txt-muted)] font-medium">{t('dash.open_positions')}</div>
-            {openPositions.map((p, i) => {
-              const isLong = p.side !== 'short'
-              const upnl = parseFloat(p.unrealized_pnl || 0)
+            <div className="text-2xs text-[var(--txt-muted)] font-medium">Открытые позиции (бумага)</div>
+            {positions.map((p, i) => {
+              const upnl = Number(p.unrealized || 0)
+              const isLong = p.side !== -1 && p.side !== 'short'
               return (
-                <div key={i} className="flex items-center justify-between text-2xs p-1.5 rounded bg-[var(--bg)]">
-                  <div className="flex items-center gap-1.5">
+                <div key={`${p.coin}-${i}`} className="flex items-center justify-between gap-2 text-2xs p-1.5 rounded bg-[var(--bg)]">
+                  <div className="flex items-center gap-1.5 flex-shrink-0">
                     <span className={`px-1 py-0.5 rounded font-bold ${isLong ? 'bg-[var(--profit-dim)] text-[var(--profit)]' : 'bg-[var(--loss-dim)] text-[var(--loss)]'}`}>{isLong ? 'L' : 'S'}</span>
                     <span className="text-[var(--txt)] font-medium">{p.coin}</span>
                   </div>
-                  <span className={`mono font-semibold ${upnl >= 0 ? 'text-[var(--profit)]' : 'text-[var(--loss)]'}`}>
-                    {upnl >= 0 ? '+' : ''}{upnl.toFixed(2)}
-                  </span>
+                  <div className="flex items-center gap-2 min-w-0">
+                    {p.entry != null && <span className="mono text-[0.6rem] text-[var(--txt-muted)]">вх {Number(p.entry).toPrecision(5)}</span>}
+                    {p.stop != null && <span className="mono text-[0.6rem] text-[var(--txt-muted)]">стоп {Number(p.stop).toPrecision(5)}</span>}
+                    <span className={`mono font-semibold flex-shrink-0 ${upnl >= 0 ? 'text-[var(--profit)]' : 'text-[var(--loss)]'}`}>
+                      {upnl >= 0 ? '+' : ''}{upnl.toFixed(2)}
+                    </span>
+                  </div>
                 </div>
               )
             })}
           </div>
         )}
 
-        {/* ─── Описание / особенности ─── */}
-        <div className="space-y-2">
-          <div className="flex items-start gap-1">
-            <div className="text-xs text-[var(--txt-secondary)] leading-relaxed">{tagline}</div>
-            <Tip text={description} />
-          </div>
-          {tags.length > 0 && (
-            <div className="flex flex-wrap gap-1.5">
-              {tags.map(tag => (
-                <span key={tag} className="px-2 py-0.5 rounded-full text-[0.62rem] font-medium bg-[var(--surface-overlay)] text-[var(--txt-secondary)] ring-1 ring-[var(--border)]/50">
-                  {tag}
-                </span>
-              ))}
+        {trades.length > 0 && (
+          <div className="space-y-1">
+            <div className="flex items-center justify-between">
+              <span className="text-2xs text-[var(--txt-muted)] font-medium">Последние сделки</span>
+              <span className="text-[0.6rem] text-[var(--txt-muted)] mono">{trades.length} из {tradeCount}</span>
             </div>
-          )}
-        </div>
-
-        {/* ─── Таблица доходности (Backtrader) ─── */}
-        {backtest && (
-        <div className="rounded-xl bg-[var(--bg)] ring-1 ring-[var(--border)]/60 p-3">
-          <div className="flex items-center gap-1.5 mb-2">
-            <BadgeCheck size={13} className="text-[var(--info)] flex-shrink-0" />
-            <span className="text-[0.62rem] font-semibold text-[var(--txt-secondary)]">{t('bots.ft_verified')}</span>
+            <div className="max-h-52 overflow-y-auto space-y-1 pr-0.5">
+              {trades.map((tr, i) => {
+                const p = Number(tr.pnl || 0)
+                const pct = Number(tr.pnl_pct || 0)
+                const isLong = tr.side !== -1 && tr.side !== 'short'
+                const exitD = tr.exit_ts ? new Date(Number(tr.exit_ts)).toLocaleDateString() : '—'
+                const reason = tr.reason === 'stop' ? 'стоп' : tr.reason === 'trail' ? 'трейл' : tr.reason || ''
+                return (
+                  <div
+                    key={`${tr.coin}-${tr.exit_ts}-${i}`}
+                    className="flex items-center justify-between gap-2 text-2xs p-1.5 rounded bg-[var(--bg)] border border-[var(--border)]/50"
+                    title={`${tr.entry} → ${tr.exit}${tr.r_multiple != null ? ` · ${tr.r_multiple}R` : ''}`}
+                  >
+                    <div className="flex items-center gap-1.5 flex-shrink-0 min-w-0">
+                      <span className={`px-1 py-0.5 rounded font-bold ${isLong ? 'bg-[var(--profit-dim)] text-[var(--profit)]' : 'bg-[var(--loss-dim)] text-[var(--loss)]'}`}>{isLong ? 'L' : 'S'}</span>
+                      <span className="text-[var(--txt)] font-medium">{tr.coin}</span>
+                      <span className="mono text-[0.6rem] text-[var(--txt-muted)] truncate">{reason}</span>
+                    </div>
+                    <div className="flex items-center gap-2 flex-shrink-0">
+                      <span className="mono text-[0.6rem] text-[var(--txt-muted)]">{exitD}</span>
+                      <span className={`mono font-semibold ${p >= 0 ? 'text-[var(--profit)]' : 'text-[var(--loss)]'}`}>
+                        {p >= 0 ? '+' : ''}{p.toFixed(2)}
+                      </span>
+                      <span className={`mono text-[0.6rem] w-10 text-right ${pct >= 0 ? 'text-[var(--profit)]' : 'text-[var(--loss)]'}`}>
+                        {pct >= 0 ? '+' : ''}{pct.toFixed(1)}%
+                      </span>
+                    </div>
+                  </div>
+                )
+              })}
+            </div>
           </div>
-          <div className="flex items-center justify-between mb-2">
-            <span className="text-2xs font-semibold text-[var(--txt-muted)] uppercase tracking-wider">{t('bots.yearly_title')}</span>
-            <span className="text-[0.6rem] text-[var(--txt-muted)]">CAGR {backtest.summary.cagr} · DD {backtest.summary.dd}</span>
-          </div>
-          <div className="grid grid-cols-5 gap-1 text-center">
-            {backtest.years.map(y => (
-              <div key={y.year} className="rounded-md bg-[var(--surface-overlay)]/50 px-1 py-1.5">
-                <div className="text-[0.6rem] text-[var(--txt-muted)]">{y.year}</div>
-                <div className={`mono text-xs font-bold ${y.ret.startsWith('-') ? 'text-[var(--loss)]' : 'text-[var(--profit)]'}`}>{y.ret}</div>
-              </div>
-            ))}
-          </div>
-          <div className="text-[0.6rem] text-[var(--txt-muted)] mt-2 leading-snug">{t('bots.yearly_note')}</div>
-        </div>
         )}
 
-        {/* ─── Actions ─── */}
-        {!isGuest && (
+        {lastErr && (
+          <div className="flex items-start gap-2 text-[0.6rem] text-[var(--warn)]">
+            <AlertTriangle size={11} className="mt-px flex-shrink-0" />
+            <span className="break-words">Последняя ошибка цикла: {lastErr}</span>
+          </div>
+        )}
+
+        {status.data_note && (
+          <div className="flex items-start gap-2 text-[0.6rem] text-[var(--warn)]">
+            <AlertTriangle size={11} className="mt-px flex-shrink-0" />
+            <span className="break-words">{status.data_note}</span>
+          </div>
+        )}
+
+        <div className="text-[0.6rem] text-[var(--txt-muted)] leading-snug">
+          Бумажный портфель на публичных дневных свечах, ордера не выставляются. Гейт BTC200 + риск 0.32 → бэктест ≈ +29.7% CAGR при просадке ≈ 31% (mark-to-market, 0.16%/сторона, 7.9 лет).
+        </div>
+
+        {!isGuest && enabled && (
           <div className="flex gap-1.5 pt-1 mt-auto">
-            <button
-              className={`btn btn-sm flex-1 ${statusMode === 'live' ? 'btn-danger' : 'btn-primary'}`}
-              onClick={onToggle}
-              disabled={loading}
-            >
-              {loading ? <Loader /> : statusMode === 'live' ? <><Square size={11} /> {t('bots.stop')}</> : <><Play size={11} /> {t('bots.start')}</>}
+            <button className="btn btn-ghost btn-sm flex-1" onClick={onRunCycle} disabled={loading}>
+              {loading ? <Loader /> : <><RotateCcw size={12} /> Прогнать цикл</>}
             </button>
-            {onReset && <button className="btn btn-ghost btn-sm" onClick={onReset} title="Reset"><RotateCcw size={12} /></button>}
-            {onEdit && <button className="btn btn-ghost btn-sm" onClick={onEdit}><Edit3 size={12} /></button>}
           </div>
         )}
       </div>
@@ -390,201 +423,107 @@ function BotCard({
   )
 }
 
-function loadSavedConfig(key, fallback) {
-  try {
-    const raw = localStorage.getItem(key)
-    if (!raw) return fallback
-    return { ...fallback, ...JSON.parse(raw) }
-  } catch {
-    return fallback
-  }
-}
-
-export default function BotsPage({ connected, isGuest }) {
+export default function BotsPage({ connected, isGuest, isAdmin }) {
   const { t } = useTranslation()
-  const strategyDesc = getStrategyDesc(t)
-
-  const [momentumStatus, setMomentumStatus] = useState(null)
-  const [momLoading, setMomLoading] = useState(false)
-  const [impulseStatus, setImpulseStatus] = useState(null)
-  const [impLoading, setImpLoading] = useState(false)
-  const [valStatus, setValStatus] = useState(null)
-  const [valLoading, setValLoading] = useState(false)
-  const [confirmStopAll, setConfirmStopAll] = useState(false)
-  const [sliderOpen, setSliderOpen] = useState(false)
-  const [editingBot, setEditingBot] = useState(null) // 'momentum' | 'impulse' | 'validation'
-  const [saving, setSaving] = useState(false)
-  const formRef = useRef(null)
-
-  const [momLocal, setMomLocal] = useState(() => loadSavedConfig('bot_config_momentum', {
-    symbols: ['BTC', 'ETH', 'BNB', 'XRP', 'SOL', 'DOGE', 'ADA', 'TRX', 'AVAX', 'LTC'],
-    config: DEFAULT_MOM_CONFIG,
-  }))
-
-  const [impLocal, setImpLocal] = useState(() => loadSavedConfig('bot_config_impulse', {
-    symbols: ['BTC', 'ETH', 'BNB', 'XRP', 'SOL', 'DOGE', 'ADA', 'TRX', 'AVAX', 'LTC'],
-    config: DEFAULT_IMP_CONFIG,
-  }))
-
-  const [valLocal, setValLocal] = useState(() => loadSavedConfig('bot_config_validation', {
-    symbols: [...VALIDATION_SYMBOL_OPTIONS],
-    config: DEFAULT_VAL_CONFIG,
-  }))
+  const [liveStatus, setLiveStatus] = useState(null)
+  const [liveLoading, setLiveLoading] = useState(false)
+  const [liveKey, setLiveKey] = useState('')
+  const [liveCapital, setLiveCapital] = useState('')
+  const [liveSecret, setLiveSecret] = useState('')
+  const [livePass, setLivePass] = useState('')
+  const [trendStatus, setTrendStatus] = useState(null)
+  const [trendPositions, setTrendPositions] = useState([])
+  const [trendTrades, setTrendTrades] = useState([])
+  const [trendLoading, setTrendLoading] = useState(false)
+  const [trendMirrorBusy, setTrendMirrorBusy] = useState(false)
+  const [confirmMirrorArm, setConfirmMirrorArm] = useState(false)
 
   const refreshStatus = useCallback(async () => {
-    try {
-      const m = await api.momentumStatus().catch(() => null)
-      if (m) {
-        setMomentumStatus(m)
-        if (m.config) {
-          setMomLocal(prev => ({
-            symbols: m.config.symbols || prev.symbols,
-            config: { ...prev.config, ...pickRotationParams(m.config) },
-          }))
-        }
-      }
-    } catch { /* ignore */ }
-    try {
-      const i = await api.impulseStatus().catch(() => null)
-      if (i) {
-        setImpulseStatus(i)
-        if (i.config) {
-          setImpLocal(prev => ({
-            symbols: i.config.symbols || prev.symbols,
-            config: { ...prev.config, ...pickParams(i.config, IMPULSE_PARAMS) },
-          }))
-        }
-      }
-    } catch { /* ignore */ }
-    try {
-      const v = await api.validationStatus().catch(() => null)
-      if (v) {
-        setValStatus(v)
-        if (v.config) {
-          setValLocal(prev => ({
-            symbols: v.config.symbols || prev.symbols,
-            config: { ...prev.config, ...pickParams(v.config, VALIDATION_PARAMS) },
-          }))
-        }
-      }
-    } catch { /* ignore */ }
-  }, [])
+    // Only the trend book and the LIVE connection: other bots are retired.
+    const [ls, tr, trp, trt] = await Promise.all([
+      api.liveStatus().catch(() => null),
+      isAdmin ? api.trendStatus().catch(() => null) : Promise.resolve(null),
+      isAdmin ? api.trendPositions().catch(() => null) : Promise.resolve(null),
+      isAdmin ? api.trendTrades(20).catch(() => null) : Promise.resolve(null),
+    ])
+    if (ls) setLiveStatus(ls)
+    if (tr) setTrendStatus(tr)
+    if (trp) setTrendPositions(trp.positions || [])
+    if (trt) setTrendTrades(trt.trades || [])
+  }, [isAdmin])
 
   useEffect(() => {
     refreshStatus()
-    const id = setInterval(refreshStatus, 10000)
+    // Daily book + hourly cycle: 60s is enough and keeps the API quiet.
+    const id = setInterval(refreshStatus, 60000)
     return () => clearInterval(id)
   }, [connected, refreshStatus])
 
-  const momToggle = async () => {
-    setMomLoading(true)
+  const trendCycle = async () => {
+    setTrendLoading(true)
     try {
-      if (momentumStatus?.running) {
-        await api.momentumStop()
-      } else {
-        await api.momentumStart({
-          symbols: momLocal.symbols,
-          ...momLocal.config,
-          leverage: momLocal.config.max_leverage,
-        })
-      }
+      await api.trendCycle()
       await refreshStatus()
-    } catch (e) { alert(e.message) }
-    setMomLoading(false)
+    } catch (e) { alert(e?.message || String(e)) }
+    setTrendLoading(false)
   }
 
-  const impToggle = async () => {
-    setImpLoading(true)
+  const trendMirrorToggle = async (enable) => {
+    setTrendMirrorBusy(true)
     try {
-      if (impulseStatus?.running) {
-        await api.impulseStop()
-      } else {
-        await api.impulseStart({
-          symbols: impLocal.symbols,
-          ...impLocal.config,
-        })
-      }
+      const r = enable ? await api.trendMirrorEnable() : await api.trendMirrorDisable()
+      if (r && r.ok === false) alert(r.reason || 'не удалось изменить арминг зеркала')
       await refreshStatus()
-    } catch (e) { alert(e.message) }
-    setImpLoading(false)
+    } catch (e) { alert(e?.message || String(e)) }
+    setTrendMirrorBusy(false)
+    setConfirmMirrorArm(false)
   }
 
-  const valToggle = async () => {
-    setValLoading(true)
-    try {
-      if (valStatus?.running) {
-        await api.validationStop()
-      } else {
-        await api.validationStart({
-          symbols: valLocal.symbols,
-          ...valLocal.config,
-        })
-      }
-      await refreshStatus()
-    } catch (e) { alert(e.message) }
-    setValLoading(false)
-  }
-
-  const handleSave = (botData) => {
-    setSaving(true)
-    const payload = { symbols: botData.symbols, config: botData.config }
-    if (editingBot === 'momentum') {
-      setMomLocal(payload)
-      localStorage.setItem('bot_config_momentum', JSON.stringify(payload))
-    } else if (editingBot === 'impulse') {
-      setImpLocal(payload)
-      localStorage.setItem('bot_config_impulse', JSON.stringify(payload))
-    } else if (editingBot === 'validation') {
-      setValLocal(payload)
-      localStorage.setItem('bot_config_validation', JSON.stringify(payload))
+  const liveConnect = async () => {
+    const cap = Number(liveCapital)
+    if (!(cap >= 10)) {
+      alert('Укажите лимит LIVE (мин. $10)')
+      return
     }
-    setTimeout(() => {
-      setSaving(false)
-      setSliderOpen(false)
-      setEditingBot(null)
-    }, 200)
+    if (!liveKey?.trim() || !liveSecret?.trim() || !livePass?.trim()) {
+      alert('Заполните API Key, Secret и Passphrase')
+      return
+    }
+    setLiveLoading(true)
+    try {
+      const res = await api.liveConnect({
+        key: liveKey.trim(),
+        secret: liveSecret.trim(),
+        passphrase: livePass.trim(),
+        confirm: 'LIVE',
+        capital: cap,
+      })
+      setLiveKey(''); setLiveSecret(''); setLivePass(''); setLiveCapital('')
+      // Optimistic UI — status may lag one poll
+      setLiveStatus((prev) => ({
+        ...(prev || {}),
+        connected: true,
+        enabled: true,
+        capital: res?.capital ?? cap,
+        equity: res?.equity ?? (prev?.equity || 0),
+      }))
+      await refreshStatus()
+    } catch (e) {
+      alert(e?.message || String(e) || 'Не удалось подключить LIVE')
+    } finally {
+      setLiveLoading(false)
+    }
   }
 
-  const momRunning = !!momentumStatus?.running
-  const momStartedAt = momentumStatus?.started_at ? Date.parse(momentumStatus.started_at) : null
-
-  const momCfg = momentumStatus?.config
-  const momTags = [
-    ...(momCfg?.symbols?.length ? [`${momCfg.symbols.length} монет`] : []),
-    t('bots.tag_timeframe'),
-    t('bots.tag_positions', { n: momCfg?.top_k || 2 }),
-    ...(momCfg?.max_leverage ? [t('bots.tag_leverage', { x: momCfg.max_leverage })] : []),
-    t('bots.tag_regime'),
-    t('bots.tag_trailing'),
-    t('bots.tag_roi'),
-  ]
-
-  const impRunning = !!impulseStatus?.running
-  const impStartedAt = impulseStatus?.started_at ? Date.parse(impulseStatus.started_at) : null
-
-  const valRunning = !!valStatus?.running
-  const valStartedAt = valStatus?.started_at ? Date.parse(valStatus.started_at) : null
-
-  const valCfg = valStatus?.config
-  const valTags = [
-    ...(valCfg?.symbols?.length ? [`${valCfg.symbols.length} монет`] : []),
-    t('bots.tag_timeframe'),
-    t('bots.tag_positions', { n: valCfg?.top_k || 4 }),
-    ...(valCfg?.max_leverage ? [t('bots.tag_leverage', { x: valCfg.max_leverage })] : []),
-    t('bots.tag_breakout'),
-    t('bots.tag_partial_tp'),
-  ]
-
-  const impCfg = impulseStatus?.config
-  const impTags = [
-    ...(impCfg?.symbols?.length ? [`${impCfg.symbols.length} монет`] : []),
-    t('bots.tag_timeframe'),
-    t('bots.tag_positions', { n: impCfg?.top_k || 4 }),
-    ...(impCfg?.max_leverage ? [t('bots.tag_leverage', { x: impCfg.max_leverage })] : []),
-    t('bots.tag_pyramid'),
-    t('bots.tag_cascade_tp'),
-    t('bots.tag_trailing'),
-  ]
+  const liveDisconnect = async () => {
+    setLiveLoading(true)
+    try {
+      await api.liveDisconnect()
+      setLiveStatus({ connected: false, enabled: false })
+      await refreshStatus()
+    } catch (e) { alert(e?.message || String(e)) }
+    setLiveLoading(false)
+  }
 
   return (
     <div className="h-full flex flex-col p-4 gap-4 overflow-auto">
@@ -593,302 +532,54 @@ export default function BotsPage({ connected, isGuest }) {
           <h2 className="text-lg font-bold text-[var(--txt)]">{t('bots.title')}</h2>
           <p className="text-xs text-[var(--txt-muted)]">{t('bots.subtitle')}</p>
         </div>
-        <div className="flex gap-2">
-          {!isGuest && (
-            <button className="btn btn-ghost btn-sm" onClick={() => setConfirmStopAll(true)}>
-              <Square size={12} /> {t('bots.stop_all')}
-            </button>
-          )}
+      </div>
+
+      <TrendHowItWorks />
+
+      {!isAdmin ? (
+        <div className="panel p-4 text-xs text-[var(--txt-muted)]">
+          Карточка бота доступна только владельцу.
         </div>
-      </div>
-
-      <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-3">
-        <BotCard
-          id="momentum"
-          name={t('dash.momentum_bot')}
-          stratId="momentum_rotation"
-          version={momentumStatus?.version}
-          icon={TrendingUp}
-          accentDim="bg-[var(--info-dim)]"
-          accentTxt="text-[var(--info)]"
-          statusMode={momRunning ? 'live' : 'stopped'}
-          statusLabel={momRunning ? t('bots.status_running') : t('bots.status_stopped')}
-          coins={momentumStatus?.config?.symbols || momLocal.symbols}
-          description={momentumStatus?.description || strategyDesc.momentum}
-          tags={momTags}
-          tagline={t('bots.tagline')}
-          backtest={MOM_BACKTEST}
-          pnl={momentumStatus?.total_pnl || 0}
-          trades={momentumStatus?.total_trades || 0}
-          winRate={momentumStatus?.win_rate}
-          sparklinePnl={momentumStatus?.total_pnl || 0}
-          startedAt={momRunning ? momStartedAt : null}
-          openPositions={momentumStatus?.open_positions || []}
-          onToggle={momToggle}
-          onEdit={() => { setEditingBot('momentum'); setSliderOpen(true) }}
-          isGuest={isGuest}
-          loading={momLoading}
-          t={t}
-        />
-
-        <BotCard
-          id="impulse"
-          name={t('docs.strat_impulse_title')}
-          stratId={impulseStatus?.strategy || 'impulse_1d'}
-          version={impulseStatus?.version}
-          icon={Zap}
-          accentDim="bg-[var(--profit-dim)]"
-          accentTxt="text-[var(--profit)]"
-          statusMode={impRunning ? 'live' : 'stopped'}
-          statusLabel={impRunning ? t('bots.status_running') : t('bots.status_stopped')}
-          coins={impulseStatus?.config?.symbols || impLocal.symbols}
-          description={impulseStatus?.description || strategyDesc.impulse}
-          tags={impTags}
-          tagline={t('bots.tagline_impulse')}
-          backtest={IMP_BACKTEST}
-          pnl={impulseStatus?.total_pnl || 0}
-          trades={impulseStatus?.total_trades || 0}
-          winRate={impulseStatus?.win_rate}
-          sparklinePnl={impulseStatus?.total_pnl || 0}
-          startedAt={impRunning ? impStartedAt : null}
-          openPositions={impulseStatus?.open_positions || []}
-          onToggle={impToggle}
-          onReset={() => {
-            if (window.confirm('Сбросить историю сделок Impulse 1D?')) {
-              api.impulseReset().then(refreshStatus).catch(e => alert(e.message))
-            }
-          }}
-          onEdit={() => { setEditingBot('impulse'); setSliderOpen(true) }}
-          isGuest={isGuest}
-          loading={impLoading}
-          t={t}
-        />
-
-        {!isGuest && (
-          <BotCard
-            id="validation"
-            name={t('dash.validation_bot')}
-            stratId={valStatus?.strategy || 'macd_donchian_validation'}
-            version={valStatus?.version}
-            icon={FlaskConical}
-            accentDim="bg-[var(--warn-dim)]"
-            accentTxt="text-[var(--warn)]"
-            statusMode={valRunning ? 'live' : 'stopped'}
-            statusLabel={valRunning ? t('bots.status_running') : t('bots.status_stopped')}
-            coins={valStatus?.config?.symbols || valLocal.symbols}
-            description={valStatus?.description || t('bots.validation_desc')}
-            tags={valTags}
-            tagline={t('bots.tagline_validation')}
-            backtest={VAL_BACKTEST}
-            pnl={valStatus?.total_pnl || 0}
-            trades={valStatus?.total_trades || 0}
-            winRate={valStatus?.win_rate}
-            sparklinePnl={valStatus?.total_pnl || 0}
-            startedAt={valRunning ? valStartedAt : null}
-            openPositions={valStatus?.open_positions || []}
-            onToggle={valToggle}
-            onReset={() => {
-              if (window.confirm(t('bots.validation_reset_confirm'))) {
-                api.validationReset().then(refreshStatus).catch(e => alert(e.message))
-              }
-            }}
-            onEdit={() => { setEditingBot('validation'); setSliderOpen(true) }}
+      ) : (
+        <div className="grid grid-cols-1 xl:grid-cols-3 gap-3 items-start">
+          <div className="xl:col-span-2">
+            <TrendPortfolioCard
+              status={trendStatus}
+              positions={trendPositions}
+              trades={trendTrades}
+              onRunCycle={trendCycle}
+              onMirrorArm={() => setConfirmMirrorArm(true)}
+              onMirrorDisarm={() => trendMirrorToggle(false)}
+              mirrorBusy={trendMirrorBusy}
+              loading={trendLoading}
+              isGuest={isGuest}
+              t={t}
+            />
+          </div>
+          <LiveConnectionCard
+            connected={!!liveStatus?.connected && liveStatus?.enabled !== false}
+            liveStatus={liveStatus}
+            loading={liveLoading}
+            liveKey={liveKey} setLiveKey={setLiveKey}
+            liveSecret={liveSecret} setLiveSecret={setLiveSecret}
+            livePass={livePass} setLivePass={setLivePass}
+            liveCapital={liveCapital} setLiveCapital={setLiveCapital}
+            onConnect={liveConnect}
+            onDisconnect={liveDisconnect}
             isGuest={isGuest}
-            loading={valLoading}
-            t={t}
           />
-        )}
-      </div>
-
-      <SliderPanel
-        open={sliderOpen}
-        onClose={() => { setSliderOpen(false); setEditingBot(null) }}
-        title={`${t('bots.edit')} ${
-          editingBot === 'impulse' ? t('docs.strat_impulse_title')
-          : editingBot === 'validation' ? t('dash.validation_bot')
-          : 'Momentum'
-        }`}
-        footer={
-          <>
-            <button className="btn btn-ghost" onClick={() => { setSliderOpen(false); setEditingBot(null) }}>{t('bots.cancel')}</button>
-            <button className="btn btn-primary" onClick={() => formRef.current?.requestSubmit()} disabled={saving}>
-              {saving ? <Loader /> : <><Zap size={13} /> {t('bots.save')}</>}
-            </button>
-          </>
-        }
-      >
-        <BotConfigForm
-          ref={formRef}
-          botType={editingBot}
-          symbols={editingBot === 'impulse' ? impLocal.symbols : editingBot === 'validation' ? valLocal.symbols : momLocal.symbols}
-          config={editingBot === 'impulse' ? impLocal.config : editingBot === 'validation' ? valLocal.config : momLocal.config}
-          onSave={handleSave}
-        />
-      </SliderPanel>
+        </div>
+      )}
 
       <ConfirmDialog
-        open={confirmStopAll}
-        onClose={() => setConfirmStopAll(false)}
-        onConfirm={async () => {
-          try { await api.momentumStop() } catch {}
-          try { await api.impulseStop() } catch {}
-          try { await api.validationStop() } catch {}
-          await refreshStatus()
-          setConfirmStopAll(false)
-        }}
-        title={t('bots.stop_all_confirm')}
-        text={t('bots.stop_all_desc')}
+        open={confirmMirrorArm}
+        onClose={() => setConfirmMirrorArm(false)}
+        onConfirm={() => trendMirrorToggle(true)}
+        title="Армировать trend-зеркало?"
+        text={`После подтверждения бот начнёт отправлять РЕАЛЬНЫЕ market-ордера на OKX по монетам ${(trendStatus?.mirror?.coins || []).join(', ') || '—'}. Каждый вход ограничен $${Number(trendStatus?.mirror?.max_notional || 0).toFixed(0)}, всего не более $${Number(trendStatus?.mirror?.max_total_notional || 0).toFixed(0)}, и страхуется reduce-only стопом. Снять арминг можно той же кнопкой.`}
         danger
-        confirmText={t('bots.stop_all_btn')}
+        confirmText="Армировать live"
       />
     </div>
   )
 }
-
-function pickRotationParams(cfg) {
-  const out = {}
-  for (const key of ROTATION_PARAMS) {
-    if (cfg[key] != null) out[key] = cfg[key]
-  }
-  if (cfg.leverage != null && out.max_leverage == null) out.max_leverage = cfg.leverage
-  return out
-}
-
-function pickParams(cfg, keys) {
-  const out = {}
-  for (const key of keys) {
-    if (cfg[key] != null) out[key] = cfg[key]
-  }
-  return out
-}
-
-const BotConfigForm = forwardRef(function BotConfigForm({ botType, symbols, config, onSave }, ref) {
-  const { t } = useTranslation()
-  const isImpulse = botType === 'impulse'
-  const isValidation = botType === 'validation'
-  const defaultConfig = isImpulse ? DEFAULT_IMP_CONFIG : isValidation ? DEFAULT_VAL_CONFIG : DEFAULT_MOM_CONFIG
-  const PARAM_LIST = isImpulse ? IMPULSE_PARAMS : isValidation ? VALIDATION_PARAMS : ROTATION_PARAMS
-  const PARAM_META = useMemo(() => getParamMeta(t, isImpulse ? IMPULSE_PARAM_BASE : isValidation ? VALIDATION_PARAM_BASE : PARAM_BASE), [t, isImpulse, isValidation])
-
-  const [form, setForm] = useState({
-    symbols: symbols?.length ? [...symbols] : (isValidation ? [...VALIDATION_SYMBOL_OPTIONS] : ['BTC', 'ETH', 'BNB', 'XRP', 'SOL', 'DOGE', 'ADA', 'TRX', 'AVAX', 'LTC']),
-    config: { ...defaultConfig, ...config },
-  })
-
-  useEffect(() => {
-    setForm({
-      symbols: symbols?.length ? [...symbols] : (isValidation ? [...VALIDATION_SYMBOL_OPTIONS] : ['BTC', 'ETH', 'BNB', 'XRP', 'SOL', 'DOGE', 'ADA', 'TRX', 'AVAX', 'LTC']),
-      config: { ...defaultConfig, ...config },
-    })
-  }, [botType, symbols, config])
-
-  const handleSubmit = (e) => {
-    e.preventDefault()
-    onSave(form)
-  }
-
-  const updateConfig = (key, val) => {
-    setForm(f => ({ ...f, config: { ...f.config, [key]: val } }))
-  }
-
-  return (
-    <form ref={ref} onSubmit={handleSubmit} className="space-y-5">
-      <div className="flex items-center gap-2 p-2.5 rounded-lg bg-[var(--bg)] border border-[var(--border)]">
-        {isImpulse
-          ? <Zap size={14} className="text-[var(--profit)]" />
-          : isValidation
-            ? <FlaskConical size={14} className="text-[var(--warn)]" />
-            : <TrendingUp size={14} className="text-[var(--info)]" />}
-        <div>
-          <div className="text-xs font-semibold text-[var(--txt)]">
-            {isImpulse ? t('docs.strat_impulse_title') : isValidation ? t('dash.validation_bot') : t('dash.momentum_bot')}
-          </div>
-          <div className="text-2xs text-[var(--txt-muted)]">
-            {isImpulse ? 'impulse_1d' : isValidation ? 'macd_donchian_validation' : 'momentum_rotation'}
-          </div>
-        </div>
-      </div>
-
-      <div>
-        <label className="text-2xs font-medium text-[var(--txt-muted)] uppercase tracking-wider flex items-center gap-1">
-          {t('bots.coins_label')} <Tip text={t('bots.coins_tip')} />
-        </label>
-        <div className="flex flex-wrap gap-2 mt-2">
-          {(isValidation ? VALIDATION_SYMBOL_OPTIONS : SYMBOL_OPTIONS).map(s => {
-            const active = form.symbols.includes(s)
-            return (
-              <button
-                key={s}
-                type="button"
-                onClick={() => setForm(f => ({
-                  ...f,
-                  symbols: active
-                    ? (f.symbols.length > 1 ? f.symbols.filter(x => x !== s) : f.symbols)
-                    : [...f.symbols, s],
-                }))}
-                className={`px-3 py-1.5 rounded-lg text-xs font-semibold border transition-all ${
-                  active
-                    ? 'border-[var(--info)] bg-[var(--info-dim)] text-[var(--info)]'
-                    : 'border-[var(--border)] text-[var(--txt-muted)] hover:border-[var(--border-hover)]'
-                }`}
-              >
-                {s}/USDT
-              </button>
-            )
-          })}
-        </div>
-      </div>
-
-      <div>
-        <label className="text-2xs font-medium text-[var(--txt-muted)] uppercase tracking-wider mb-3 block">{t('bots.params')}</label>
-        <div className="space-y-4">
-          {PARAM_LIST.map(key => {
-            const meta = PARAM_META[key]
-            if (!meta) return null
-            const rawVal = form.config[key] ?? (meta.asPercent ? meta.min / 100 : meta.min)
-            const displayVal = toDisplay(rawVal, meta)
-            return (
-              <div key={key}>
-                <div className="flex items-center justify-between mb-1.5">
-                  <span className="text-xs text-[var(--txt-secondary)] flex items-center gap-1">
-                    {meta.label}
-                    <Tip text={meta.tip} />
-                  </span>
-                  <span className="mono text-xs font-semibold text-[var(--txt)]">{displayVal}{meta.unit}</span>
-                </div>
-                <div className="flex items-center gap-3">
-                  <input
-                    type="range"
-                    min={meta.min}
-                    max={meta.max}
-                    step={meta.step}
-                    value={displayVal}
-                    onChange={e => updateConfig(key, fromDisplay(parseFloat(e.target.value), meta))}
-                    className="flex-1"
-                  />
-                  <input
-                    type="number"
-                    className="w-20 text-right mono"
-                    value={displayVal}
-                    onChange={e => {
-                      const v = parseFloat(e.target.value)
-                      if (!isNaN(v)) updateConfig(key, fromDisplay(v, meta))
-                    }}
-                    step={meta.step}
-                    min={meta.min}
-                    max={meta.max}
-                  />
-                </div>
-                {key === 'risk_per_trade' && <RiskMeter percentValue={displayVal} />}
-              </div>
-            )
-          })}
-        </div>
-      </div>
-
-      <p className="text-2xs text-[var(--txt-muted)]">
-        {t('bots.config_apply_hint')}
-      </p>
-    </form>
-  )
-})

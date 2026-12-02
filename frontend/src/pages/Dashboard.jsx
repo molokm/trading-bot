@@ -1,84 +1,220 @@
 import React, { useState, useEffect, useMemo, useRef } from 'react'
 import {
-  Wallet, TrendingUp, TrendingDown, Activity, XCircle, Loader2, Zap,
-  ArrowUpRight, ArrowDownRight, BarChart3, Play, Square, ChevronDown, Filter, ScrollText,
-  Clock, Bot, FlaskConical
+  TrendingUp, Activity, XCircle,
+  Clock, RefreshCw, ShieldAlert, Wifi,
 } from 'lucide-react'
-import { api } from '../services/api'
-import { MetricCard, Tip, StatusBadge, Chip, PnlBar, EmptyState, Loader } from '../components/ui'
+import { api, invalidateCache } from '../services/api'
+import { Link } from 'react-router-dom'
 import { useTranslation } from '../hooks/useTranslation'
 import { fmtTs } from '../utils/time'
 
-const PAIRS = ['Все', 'BTC', 'ETH', 'BNB', 'XRP', 'SOL', 'DOGE', 'ADA', 'TRX', 'AVAX', 'LTC']
+/** Bound a network call so one stuck endpoint cannot freeze the whole page. */
+function withTimeout(promise, ms = 12000) {
+  return new Promise((resolve, reject) => {
+    const id = setTimeout(() => reject(new Error('timeout')), ms)
+    Promise.resolve(promise).then(
+      (v) => { clearTimeout(id); resolve(v) },
+      (e) => { clearTimeout(id); reject(e) },
+    )
+  })
+}
+const safeCall = (p, ms = 12000) => withTimeout(p, ms).catch(() => null)
 
-// Coins the bot actively trades — shown as live price cards on the dashboard
-const PRICE_COINS = ['BTC', 'ETH', 'BNB', 'XRP', 'SOL', 'DOGE', 'ADA', 'TRX', 'AVAX', 'LTC']
+/** Human age of a position: 3 дн, 5 ч, 12 мин. */
+function tsAge(ts) {
+  if (ts == null || ts === '') return null
+  let ms
+  if (typeof ts === 'number') ms = ts < 1e12 ? ts * 1000 : ts
+  else if (/^\d+$/.test(String(ts))) ms = Number(ts) < 1e12 ? Number(ts) * 1000 : Number(ts)
+  else ms = Date.parse(ts)
+  if (!Number.isFinite(ms)) return null
+  const diff = Date.now() - ms
+  if (diff < 0) return null
+  const days = Math.floor(diff / 86400000)
+  if (days >= 1) return `${days} дн`
+  const hours = Math.floor(diff / 3600000)
+  if (hours >= 1) return `${hours} ч`
+  return `${Math.max(1, Math.floor(diff / 60000))} мин`
+}
 
-/* ═══════ Animated Value — smooth colour transition ═══════ */
-function AnimatedValue({ children, className = '' }) {
+function reasonChip(reason) {
+  const r = String(reason || '').toLowerCase()
+  if (!r) return null
+  if (r.includes('stop') || r === 'sl') return { label: 'STOP', cls: 'text-[var(--loss)] bg-[var(--loss)]/10 border-[var(--loss)]/30' }
+  if (r.includes('trail')) return { label: 'TRAIL', cls: 'text-[var(--info)] bg-[var(--info)]/10 border-[var(--info)]/30' }
+  if (r.includes('take') || r === 'tp' || r === 'tp1' || r === 'tp2' || r.includes('partial')) return { label: 'TP', cls: 'text-[var(--profit)] bg-[var(--profit)]/10 border-[var(--profit)]/30' }
+  if (r.includes('manual')) return { label: 'ВРУЧНУЮ', cls: 'text-[var(--warn)] bg-[var(--warn)]/10 border-[var(--warn)]/30' }
+  if (r.includes('signal') || r.includes('ind_exit')) return { label: 'СИГНАЛ', cls: 'text-[var(--txt-secondary)] bg-[var(--surface)] border-[var(--border)]' }
+  return { label: r.toUpperCase().slice(0, 10), cls: 'text-[var(--txt-muted)] bg-[var(--surface)] border-[var(--border)]' }
+}
+
+function priceStr(v) {
+  const n = Number(v)
+  if (!Number.isFinite(n) || n <= 0) return '—'
+  return `$${n.toLocaleString(undefined, { maximumFractionDigits: n >= 1 ? 4 : 6 })}`
+}
+
+function dayStr(ts) {
+  const n = Number(ts)
+  if (!Number.isFinite(n) || n <= 0) return null
+  return new Date(n).toLocaleDateString('ru-RU', {
+    day: '2-digit', month: '2-digit', year: '2-digit',
+  })
+}
+
+function SectionHead({ label, count, right }) {
   return (
-    <span className={`transition-all duration-500 ${className}`}>
-      {children}
-    </span>
+    <div className="flex items-center gap-2 px-4 pt-3 pb-1.5">
+      <span className="text-[0.62rem] font-semibold uppercase tracking-wider text-[var(--txt-muted)]">{label}</span>
+      {count != null && <span className="text-2xs mono text-[var(--txt-muted)]">{count}</span>}
+      <span className="h-px flex-1 bg-[var(--border)]/70" />
+      {right}
+    </div>
   )
 }
 
-/* ═══════ Sparkline SVG — 60×20 trend line ═══════ */
-function Sparkline({ data, width = 60, height = 20 }) {
-  if (!data || data.length < 2) return null
-  const min = Math.min(...data)
-  const max = Math.max(...data)
-  const range = max - min || 1
-  const stepX = width / (data.length - 1)
-  const pathD = data.map((v, i) => {
-    const x = i * stepX
-    const y = height - ((v - min) / range) * height
-    return `${i === 0 ? 'M' : 'L'}${x.toFixed(1)},${y.toFixed(1)}`
-  }).join(' ')
-  const isPositive = data[data.length - 1] >= data[0]
-  const color = isPositive ? 'var(--profit)' : 'var(--loss)'
+/** One open position inside an engine card (paper or live). */
+function PosRow({ p, onClose, closingId, badge }) {
+  const isLong = String(p.posSide || 'long').toLowerCase() !== 'short'
+  const coin = String(p.coin || p.instId || '').replace('-USDT-SWAP', '').replace('-USD-SWAP', '')
+  const size = parseFloat(p.pos || 0)
+  const entry = parseFloat(p.avgPx || 0)
+  const mark = parseFloat(p.markPx || 0)
+  const stop = parseFloat(p.stop || 0)
+  const notional = Number(p.notional || 0)
+  const upl = p.upl !== '' && p.upl != null && Number.isFinite(parseFloat(p.upl)) ? parseFloat(p.upl) : null
+  const roe = Number.isFinite(parseFloat(p.uplRatio)) ? parseFloat(p.uplRatio) * 100 : null
+  const age = tsAge(p.entry_ts)
+  const sizeStr = size
+    ? (size >= 1 ? size.toLocaleString(undefined, { maximumFractionDigits: 3 }) : size.toPrecision(4))
+    : '—'
+  const id = `${p.instId}_${p.posSide}_${p.account_mode}`
   return (
-    <svg width={width} height={height} className='inline-block'>
-      <path d={pathD} fill='none' stroke={color} strokeWidth='1.5' strokeLinecap='round' strokeLinejoin='round' />
-    </svg>
+    <div className="flex flex-wrap items-center gap-x-3 gap-y-1 px-4 py-1.5 border-t border-[var(--border)]/40 text-2xs mono hover:bg-[var(--surface)]/40">
+      <span className="w-10 font-bold text-[var(--txt)]">{coin}</span>
+      <span className={`badge ${isLong ? 'badge-long' : 'badge-short'}`}>{isLong ? 'LONG' : 'SHORT'}</span>
+      {badge && <span className="badge badge-demo">{badge}</span>}
+      {p.trend_live && <span className="badge badge-ai">TREND</span>}
+      <span className="text-[var(--txt-muted)]">разм <span className="text-[var(--txt)]">{sizeStr}</span></span>
+      {notional > 0 && (
+        <span className="text-[var(--txt-muted)]">объём <span className="text-[var(--txt)]">${notional.toLocaleString(undefined, { maximumFractionDigits: 0 })}</span></span>
+      )}
+      <span className="text-[var(--txt-muted)]">вход <span className="text-[var(--txt)]">{priceStr(entry)}</span></span>
+      {mark > 0 && <span className="text-[var(--txt-muted)]">марка <span className="text-[var(--txt)]">{priceStr(mark)}</span></span>}
+      {stop > 0 && <span className="text-[var(--txt-muted)]">стоп <span className="text-[var(--loss)]">{priceStr(stop)}</span></span>}
+      {age && <span className="text-[var(--txt-muted)]">{age}</span>}
+      {upl != null ? (
+        <span className={`ml-auto font-bold ${upl >= 0 ? 'text-[var(--profit)]' : 'text-[var(--loss)]'}`}>
+          {upl >= 0 ? '+' : ''}{upl.toFixed(2)}
+          {roe != null && <span className="ml-1 font-medium opacity-80">({roe >= 0 ? '+' : ''}{roe.toFixed(2)}%)</span>}
+        </span>
+      ) : <span className="ml-auto text-[var(--txt-muted)]">—</span>}
+      {onClose && (
+        <button
+          type="button"
+          onClick={() => onClose(p)}
+          disabled={closingId === id}
+          className="btn btn-danger btn-sm !py-0 !px-1.5"
+          title="Закрыть демо-позицию"
+        >
+          {closingId === id ? '…' : <XCircle size={11} />}
+        </button>
+      )}
+    </div>
   )
 }
 
-/* ═══════ Helper: check admin access ═══════ */
-function isAdmin(isGuest) {
-  return !isGuest
+/** One closed trade inside an engine card. */
+function TradeRow({ tr, kind = 'paper', locale, preLive = false }) {
+  const entry = Number(tr.entry ?? tr.entry_px ?? tr.entry_price ?? 0)
+  const exit = Number(tr.exit ?? tr.price ?? tr.exit_px ?? tr.exit_price ?? 0)
+  const pnl = Number(kind === 'live' ? (tr.pnl_net ?? tr.pnl ?? 0) : (tr.pnl ?? 0))
+  const sideRaw = String(tr.side ?? '').toLowerCase()
+  const isLong = kind === 'live' || sideRaw === '1' || sideRaw === 'long' || sideRaw === 'buy'
+  const ts = tr.exit_ts ?? tr.ts ?? tr.exit_time ?? tr.time
+  const chip = reasonChip(tr.reason)
+  const r = Number(tr.r_multiple)
+  return (
+    <div className={`flex flex-wrap items-center gap-x-3 gap-y-0.5 px-4 py-1.5 border-t border-[var(--border)]/40 text-2xs mono hover:bg-[var(--surface)]/40 ${preLive ? 'opacity-70' : ''}`}>
+      <span className="w-16 text-[var(--txt-muted)]">{ts ? fmtTs(ts, locale) : '—'}</span>
+      <span className="w-10 font-bold text-[var(--txt)]">{String(tr.coin || '').toUpperCase()}</span>
+      <span className={`badge ${isLong ? 'badge-long' : 'badge-short'}`}>{isLong ? 'LONG' : 'SHORT'}</span>
+      {preLive && (
+        <span
+          className="badge border text-[var(--txt-muted)] bg-[var(--surface)] border-[var(--border)]"
+          title="До форвард-старта: прогон книги на истории, не форвард-рекорд"
+        >
+          БЭКТЕСТ
+        </span>
+      )}
+      <span className="text-[var(--txt-muted)]">{priceStr(entry)} → <span className="text-[var(--txt)]">{priceStr(exit)}</span></span>
+      {chip && <span className={`badge border ${chip.cls}`}>{chip.label}</span>}
+      {Number.isFinite(r) && kind !== 'live' && (
+        <span className="text-[var(--txt-muted)]">{r >= 0 ? '+' : ''}{r.toFixed(1)}R</span>
+      )}
+      <span className={`ml-auto font-bold ${pnl >= 0 ? 'text-[var(--profit)]' : 'text-[var(--loss)]'}`}>
+        {kind === 'live' && '≈'}{pnl >= 0 ? '+' : '−'}${Math.abs(pnl).toFixed(2)}
+      </span>
+    </div>
+  )
 }
 
-/* ═══════ Dashboard ═══════ */
-export default function Dashboard({ health, connected, isGuest, demoMode }) {
+export default function Dashboard({ health, connected, isGuest, isAdmin }) {
+  const demoMode = health?.demo !== false
   const [portfolio, setPortfolio] = useState(null)
   const [positions, setPositions] = useState([])
-  const [ticker, setTicker] = useState(null)
-  const [tickers, setTickers] = useState({})
-  const [momentumStatus, setMomentumStatus] = useState(null)
-  const [momentumTrades, setMomentumTrades] = useState([])
-  const [impulseStatus, setImpulseStatus] = useState(null)
-  const [validationStatus, setValidationStatus] = useState(null)
-  const [tradeLog, setTradeLog] = useState([])
+  const [trendStatus, setTrendStatus] = useState(null)
+  const [trendTrades, setTrendTrades] = useState([])
+  const [liveStatus, setLiveStatus] = useState(null)
+  const [livePnl, setLivePnl] = useState(null)
   const [pnl, setPnl] = useState(null)
+  // Drop PnL when switching Demo ↔ Live - never mix modes
+  useEffect(() => {
+    setPnl(null)
+    setPositions([])
+  }, [demoMode])
+
+  // Paper trend book (ADMIN only) — own light poll, independent of the AI tiers.
+  useEffect(() => {
+    if (!isAdmin) { setTrendStatus(null); setTrendTrades([]); return }
+    let cancelled = false
+    const pull = async () => {
+      try {
+        const [st, pos, tr] = await Promise.all([
+          api.trendStatus().catch(() => null),
+          api.trendPositions().catch(() => null),
+          api.trendTrades(10).catch(() => null),
+        ])
+        if (cancelled || !st) return
+        setTrendStatus({ ...st, open_positions: pos?.positions || [] })
+        setTrendTrades(tr?.trades || [])
+      } catch { /* ignore */ }
+    }
+    pull()
+    const id = setInterval(() => {
+      if (typeof document !== 'undefined' && document.hidden) return
+      pull()
+    }, 30000)
+    return () => { cancelled = true; clearInterval(id) }
+  }, [isAdmin])
+
   const [closing, setClosing] = useState(null)
+  const [closingAll, setClosingAll] = useState(null)
   const [loading, setLoading] = useState(true)
+  const [dataFreshAt, setDataFreshAt] = useState(null)
+  const [reconcileOpen, setReconcileOpen] = useState(false)
+  const [reconcileLoading, setReconcileLoading] = useState(false)
+  const [reconcileResult, setReconcileResult] = useState(null)
+  const [reconcileError, setReconcileError] = useState('')
 
-  // Filters
-  const [filterPair, setFilterPair] = useState('Все')
-  const [filterResult, setFilterResult] = useState('all') // all | win | loss
-  const [filterReason, setFilterReason] = useState('all')
 
-  // Persisted uptime — calculated from server-side started_at
-  const [uptimeSec, setUptimeSec] = useState(0)
-  const uptimeRef = useRef(null)
 
   const { t, locale } = useTranslation()
 
   const REASON_MAP = {
     tp: { label: 'TP', color: 'text-[var(--profit)]' },
     sl: { label: 'SL', color: 'text-[var(--loss)]' },
-    trail: { label: t('reason.trail'), color: 'text-[var(--info)]' },
+    trail: { label: t('reason.trail_stop'), color: 'text-[var(--info)]' },
     breakeven: { label: 'BE', color: 'text-[var(--warn)]' },
     manual: { label: t('reason.manual'), color: 'text-[var(--txt-secondary)]' },
     roe_threshold: { label: 'ROE', color: 'text-accent-purple' },
@@ -91,293 +227,483 @@ export default function Dashboard({ health, connected, isGuest, demoMode }) {
     trailing:   { label: 'Trail',  color: 'text-[var(--info)]' },
   }
 
+  // Fast tier ~20s (bot pulse / prices). Slow tier ~75s (PnL + trades).
+  const slowRef = useRef(0)
   useEffect(() => {
-    const started = momentumStatus?.started_at
-    if (!started) { setUptimeSec(0); return }
-    const startedMs = new Date(started).getTime()
-    if (isNaN(startedMs)) { setUptimeSec(0); return }
-    const tick = () => setUptimeSec(Math.max(0, Math.floor((Date.now() - startedMs) / 1000)))
-    tick()
-    uptimeRef.current = setInterval(tick, 1000)
-    return () => { if (uptimeRef.current) clearInterval(uptimeRef.current) }
-  }, [momentumStatus?.started_at])
+    // First paint: only fast tier (status + prices). Heavy PnL/trades after a
+    // short delay — 50ms was too tight, both requests left at the same time.
+    loadData({ fastOnly: true })
+    const slowTimer = setTimeout(() => {
+      slowRef.current = Date.now()
+      loadData({ fastOnly: false })
+    }, 300)
+    const fastId = setInterval(() => {
+      if (typeof document !== 'undefined' && document.hidden) return
+      const now = Date.now()
+      if (now - (slowRef.current || 0) >= 90000) {
+        slowRef.current = now
+        loadData({ fastOnly: false })
+      } else {
+        loadData({ fastOnly: true })
+      }
+    }, 25000)
+    return () => {
+      clearInterval(fastId)
+      clearTimeout(slowTimer)
+    }
+  }, [connected, demoMode])
 
   useEffect(() => {
-    loadData()
-    const interval = setInterval(loadData, 10000)
-    return () => clearInterval(interval)
-  }, [connected])
-
-  // Skip polling while the tab is hidden — frees the (throttled) server
-  // instance and avoids piling up requests in the background.
-  useEffect(() => {
-    const onVis = () => { if (!document.hidden) loadData() }
+    const onVis = () => { if (!document.hidden) loadData({ fastOnly: true }) }
+    const onMode = () => {
+      invalidateCache()
+      slowRef.current = 0
+      loadData({ fastOnly: false })
+    }
     document.addEventListener('visibilitychange', onVis)
-    return () => document.removeEventListener('visibilitychange', onVis)
-  }, [connected])
+    window.addEventListener('trading-mode-changed', onMode)
+    return () => {
+      document.removeEventListener('visibilitychange', onVis)
+      window.removeEventListener('trading-mode-changed', onMode)
+    }
+  }, [connected, demoMode])
 
-  async function loadData() {
+  async function loadData(opts = {}) {
     if (!connected) { setLoading(false); return }
-    if (document.hidden) return
-    // Fast tier — renders immediately; the slow tier below fills in when ready.
+    if (document.hidden && !opts.force) return
+
+    const hasAuth = !!(typeof localStorage !== 'undefined' && localStorage.getItem('auth_token'))
+
     try {
-      const [pf, pos, tk, momStatus, impStatus, valStatus, priceTickers] = await Promise.all([
-        api.getPortfolio().catch(() => null),
-        api.getPositions('SWAP').catch(() => null),
-        api.getTicker('BTC-USDT-SWAP').catch(() => null),
-        api.momentumStatus().catch(() => null),
-        api.impulseStatus().catch(() => null),
-        api.validationStatus().catch(() => null),
-        api.getTickers(PRICE_COINS.map(c => `${c}-USDT-SWAP`)).catch(() => null),
-      ])
-      if (pf) setPortfolio(pf)
-      if (pos) setPositions(pos.positions || [])
-      if (tk) setTicker(tk)
-      if (momStatus) setMomentumStatus(momStatus)
-      if (impStatus) setImpulseStatus(impStatus)
-      if (valStatus) setValidationStatus(valStatus)
-      if (priceTickers?.tickers) {
-        const byCoin = {}
-        priceTickers.tickers.forEach(tp => {
-          const id = (tp.instId || '').replace('-USDT-SWAP', '')
-          if (id) byCoin[id] = tp
-        })
-        setTickers(byCoin)
+      // Fast tier: auth-only account calls. Public tickers and the AI status
+      // feed were only used by the retired bot cards, so they are gone.
+      const tasks = []
+      if (hasAuth) {
+        tasks.push(safeCall(api.getPortfolio()))
+        tasks.push(safeCall(api.getPositions('SWAP')))
+        tasks.push(safeCall(api.liveStatus()))
+      }
+      const results = await Promise.all(tasks)
+      if (hasAuth) {
+        const pf = results[0]
+        const pos = results[1]
+        const liveSt = results[2]
+        if (pf) setPortfolio(pf)
+        if (pos) setPositions(pos.positions || [])
+        if (liveSt) setLiveStatus(liveSt)
       }
       setLoading(false)
     } catch { setLoading(false) }
-    // Slow tier — expensive OKX-bills pipelines; served from the server-side
-    // 30s cache, so updates arrive a little after the fast tier.
+    if (opts.fastOnly) return
+
+    // Slow tier: single public payload (20s server cache) — PnL + trades + demo/live cards.
     try {
-      const [momTrades, trades, pnlData] = await Promise.all([
-        api.momentumTrades(30).catch(() => null),
-        api.getPairedTrades(50).catch(() => null),
-        api.getPnl().catch(() => null),
-      ])
-      if (momTrades) setMomentumTrades(momTrades.trades || [])
-      if (trades) setTradeLog(trades.trades || [])
-      if (pnlData) setPnl(pnlData)
+      const dash = await safeCall(api.meDashboard(), 6000)
+      let pnlData = null
+      let livePnlData = null
+      if (dash) {
+        pnlData = dash?.pnl || {}
+        if (pnlData && pnlData.total != null) {
+          setPnl({ ...pnlData, account_mode: pnlData.account_mode || 'demo' })
+        }
+        // LIVE card: the engine payload lives under pnl.live / pnl.live_total
+        // (top-level dash.live is the legacy mirror summary and has neither).
+        const liveEngine = (pnlData && pnlData.live) || null
+        if (liveEngine && liveEngine.total != null) {
+          livePnlData = { ...liveEngine, account_mode: 'live' }
+          setLivePnl(livePnlData)
+        } else if (pnlData && pnlData.live_total != null) {
+          livePnlData = { ...pnlData, account_mode: 'live', total: pnlData.live_total }
+          setLivePnl(livePnlData)
+        }
+      } else {
+        const [_pnlData, _livePnlData] = await Promise.all([
+          safeCall(api.getPnlSummary({ mode: 'demo' }).catch(() => api.getPnl({ mode: 'demo' })), 15000),
+          safeCall(api.getPnlSummary({ mode: 'live' }).catch(() => api.getPnl({ mode: 'live' })), 15000),
+        ])
+        livePnlData = _livePnlData
+        if (livePnlData && !livePnlData.detail && livePnlData.total != null) {
+          setLivePnl({ ...livePnlData, account_mode: 'live' })
+        }
+        pnlData = _pnlData
+      }
+      if (pnlData && !pnlData.detail && (pnlData.total != null || pnlData['1d'] != null || pnlData.per_bot)) {
+        // ONLY accept pnl_engine payloads - never bot-status seeds
+        const src = String(pnlData.source || '')
+        const okSrc = (
+          src.startsWith('exchange')
+          || src.startsWith('db_trades')
+          || src.startsWith('app_closed')
+          || src === 'error'
+          || !!pnlData.engine
+          || !!pnlData.pnl_epoch
+        )
+        if (okSrc || pnlData.pnl_epoch) {
+          const wantMode = demoMode ? 'demo' : 'live'
+          const gotMode = String(pnlData.account_mode || '').toLowerCase()
+          // Ignore payload from the other account mode
+          if (gotMode && gotMode !== wantMode) {
+            console.warn('[pnl] ignore mismatched mode', gotMode, 'want', wantMode)
+          } else {
+            setPnl(prev => {
+              const newTot = Math.abs(Number(pnlData.total ?? 0))
+              const oldTot = Math.abs(Number(prev?.total ?? 0))
+              const newSrc = String(pnlData.source || '')
+              const prevMode = String(prev?.account_mode || '').toLowerCase()
+              // Zero on purpose when live has no closes - do not keep demo total
+              if (prevMode && prevMode !== wantMode) {
+                return { ...pnlData, account_mode: gotMode || wantMode }
+              }
+              if (prev && oldTot > 0.01 && newTot < 0.01 && (newSrc === 'error' || newSrc === 'none')) {
+                return prev
+              }
+              return { ...pnlData, account_mode: gotMode || wantMode }
+            })
+          }
+        }
+      } else if (health?.sm_diag && (health.sm_diag.pnl_total != null || health.sm_diag.pnl_per_bot)) {
+        const sd = health.sm_diag
+        setPnl({
+          total: Number(sd.pnl_total ?? 0),
+          '1d': Number(sd.pnl_1d ?? 0),
+          week: Number(sd.pnl_week ?? 0),
+          '7d': Number(sd.pnl_week ?? 0),
+          '30d': Number(sd.pnl_total ?? 0),
+          unrealized: Number(sd.pnl_unrealized ?? 0),
+          per_bot: sd.pnl_per_bot || {},
+          per_bot_all: sd.pnl_per_bot || {},
+          source: sd.pnl_source || 'health_fallback',
+        })
+      }
+      setDataFreshAt(Date.now())
     } catch {}
   }
 
-  // Derived values (declared early — before any useMemo that depends on them)
-  const change24hPct = (tk) => {
-    if (!tk || !tk.last || !tk.open24h || parseFloat(tk.open24h) <= 0) return 0
-    return ((parseFloat(tk.last) - parseFloat(tk.open24h)) / parseFloat(tk.open24h)) * 100
-  }
-  const btcChange = ticker ? change24hPct(ticker).toFixed(2) : '0.00'
   const totalEquity = portfolio ? portfolio.totalEqUsd || 0 : 0
-  const unrealizedPnl = pnl?.unrealized || 0
-  const pnlTotal = pnl?.total || 0
-  const pnlDay = pnl?.['1d'] || 0
-  const pnlWeek = pnl?.week || 0
-  const pnlMonth = pnl?.['30d'] || 0
-
-  // Per-strategy realized PnL breakdown (from /api/pnl per_bot)
-  const botNameMap = {
-    rotation_strategy: 'Momentum',
-    momentum_strategy: 'Momentum',
-    impulse_strategy: 'Impulse 1D',
-    validation_strategy: 'MACD+Donchian Validation',
-  }
-  const pnlByBot = useMemo(() => {
-    const per = pnl?.per_bot || {}
-    return Object.entries(per)
-      .map(([bid, val]) => ({ name: botNameMap[bid] || bid, val }))
-      .sort((a, b) => Math.abs(b.val) - Math.abs(a.val))
-  }, [pnl])
-
-    // Raw trades from DB + bot log (used as source for activeTrades)
-  const allTrades = useMemo(() => {
-    const combined = [...tradeLog]
-    const pairedKeys = new Set(tradeLog.map(t => `${t.inst_id}_${t.entry_time}_${t.exit_time}`))
-    for (const mt of momentumTrades) {
-      const key = `${mt.symbol}_${mt.time}_${mt.time}`
-      if (pairedKeys.has(key)) continue
-      // Full close trade with both prices (in-memory)
-      if (mt.entry_price && mt.exit_price) {
-        const isLongClose = (mt.pos_side === 'long' && mt.side === 'sell')
-                           || (mt.pos_side === 'short' && mt.side === 'buy')
-        if (!isLongClose && mt.pos_side) continue
-        combined.push({
-          entry_time: mt.time, exit_time: mt.time, inst_id: mt.symbol,
-          side: mt.pos_side === 'short' ? 'sell' : 'buy',
-          entry_px: mt.entry_price, exit_px: mt.exit_price,
-          pnl: mt.pnl, reason: mt.reason || '', signal_id: mt.ord_id,
-          bot: mt.bot,
-        })
-      // DB-restored close trade (pnl!=0 but may lack entry_price)
-      } else if (mt.pnl != null && parseFloat(mt.pnl) !== 0 && !mt.entry) {
-        combined.push({
-          entry_time: mt.time, exit_time: mt.time, inst_id: mt.symbol,
-          side: (mt.pos_side === 'short' || mt.side === 'sell') ? 'sell' : 'buy',
-          entry_px: mt.entry || null, exit_px: mt.exit_price || null,
-          pnl: mt.pnl, reason: mt.reason || 'closed', signal_id: mt.ord_id,
-          bot: mt.bot,
-        })
-      // Entry / open trade
-      } else if (mt.reason === 'open' || (mt.entry && !mt.exit_price)) {
-        combined.push({
-          entry_time: mt.time, exit_time: null, inst_id: mt.symbol,
-          side: (mt.pos_side === 'short' || mt.side === 'sell') ? 'sell' : 'buy',
-          entry_px: mt.entry, exit_px: null, pnl: null, reason: 'open', signal_id: mt.ord_id,
-          bot: mt.bot,
-        })
-      }
+  // Prefer sum of live OKX position rows (same source as the positions table).
+  // /api/pnl.unrealized is a slower cached path and can disagree with the table.
+  const unrealizedFromPositions = positions.reduce(
+    (s, p) => s + (parseFloat(p.upl) || 0), 0
+  )
+  const unrealizedPnl = positions.length > 0
+    ? unrealizedFromPositions
+    : (pnl?.unrealized || 0)
+  // DEMO positions from the exchange (paper account).  In live view the same
+  // rows arrive through /api/live/status, so we skip them here to avoid dupes.
+  const demoPositions = useMemo(() => {
+    if (!demoMode) return []
+    const result = []
+    const keys = new Set()
+    for (const p of (positions || [])) {
+      const key = `${p.instId || ''}|${(p.posSide || 'long').toLowerCase()}`
+      if (keys.has(key)) continue
+      keys.add(key)
+      result.push({ ...p, account_mode: 'demo', bot: p.bot || 'Daily Trend' })
     }
-    combined.sort((a, b) => {
-      const ta = a.exit_time || a.entry_time || ''
-      const tb = b.exit_time || b.entry_time || ''
-      return tb.localeCompare(ta)
+    return result
+  }, [positions, demoMode])
+
+  // Live-mirror detail from the trend book: stop, notional and entry time.
+  const trendMirrorByCoin = useMemo(() => {
+    const m = {}
+    for (const p of (trendStatus?.mirror?.positions || [])) {
+      const coin = String(p.coin || p.inst_id || '').replace('-USDT-SWAP', '').toUpperCase()
+      if (coin) m[coin] = p
+    }
+    return m
+  }, [trendStatus?.mirror?.positions])
+
+  // Paper positions of the trend book (off-exchange, read-only).
+  const paperPositions = useMemo(() => {
+    return (trendStatus?.open_positions || []).map((p) => {
+      const coin = String(p.coin || '').toUpperCase()
+      const isShort = p.side === -1 || p.side === 'short'
+      return {
+        instId: `${coin}-USDT-SWAP`,
+        coin,
+        posSide: isShort ? 'short' : 'long',
+        pos: String(p.qty ?? ''),
+        avgPx: String(p.entry ?? ''),
+        markPx: String(p.mark ?? ''),
+        upl: p.unrealized ?? '',
+        uplRatio: p.unrealized_pct != null ? Number(p.unrealized_pct) / 100 : '',
+        notional: Number(p.notional || 0),
+        stop: p.stop,
+        entry_ts: p.entry_ts,
+        account_mode: 'paper',
+        bot: 'Daily Trend',
+        readonly: true,
+      }
     })
-    return combined
-  }, [tradeLog, momentumTrades])
+  }, [trendStatus?.open_positions])
 
-  // Active trades — one row per position (open from live status, closed from trade log)
-  const activeTrades = useMemo(() => {
-    const rows = []
-    const tp1Pct = momentumStatus?.config?.tp1_pct || 0.015
-
-    // 1. Open positions — live data from bot status (updates in-place on TP1/SL1)
-    const allOpen = [
-      ...(momentumStatus?.open_positions || []).map(p => ({ ...p, bot: 'Momentum' })),
-      ...(impulseStatus?.open_positions || []).map(p => ({ ...p, bot: 'Impulse 1D' })),
-      ...(validationStatus?.open_positions || []).map(p => ({ ...p, bot: 'Validation' })),
-    ]
-    for (const p of allOpen) {
-      const isLong = p.side !== 'short'
-      rows.push({
-        type: 'open',
-        time: p.opened_at || '',
-        symbol: p.symbol,
-        inst_id: p.inst_id || p.symbol,
-        side: isLong ? 'buy' : 'sell',
-        pos_side: p.side,
-        entry: p.entry_price ?? p.entry,
-        stop: p.stop_price ?? p.stop,
-        tp1: p.tp1,
-        tp2: p.tp2,
-        be: p.be_price ?? (isLong ? (p.entry_price ?? p.entry) * 0.999 : (p.entry_price ?? p.entry) * 1.001),
-        mark: p.mark_px,
-        size: p.size_original ?? p.size,
-        size_remaining: p.size_remaining ?? p.size,
-        stage: p.stage,
-        pos_mode: p.pos_mode,
-        breakeven: p.breakeven,
-        partial_done: p.partial_done,
-        unrealized_pnl: p.unrealized_pnl,
-        pnl: null,
-        reason: 'open',
-        bot: p.bot,
+  // Real positions on the LIVE account (the trend mirror executes here).
+  const mirrorPositions = useMemo(() => {
+    const result = []
+    const keys = new Set()
+    for (const lp of (liveStatus?.open_positions || [])) {
+      const coin = (lp.coin || lp.symbol || '').replace('-USDT-SWAP', '').toUpperCase()
+      const side = (lp.side || 'long').toLowerCase().includes('short') ? 'short' : 'long'
+      const sz = parseFloat(lp.size || 0)
+      if (!sz && sz !== 0) continue
+      if (!coin && !lp.symbol) continue
+      const instId = lp.symbol || `${coin}-USDT-SWAP`
+      const key = `${instId}|${side}`
+      if (keys.has(key)) continue
+      keys.add(key)
+      const tm = trendMirrorByCoin[coin]
+      result.push({
+        instId,
+        coin,
+        posSide: side,
+        pos: String(sz || lp.size || 0),
+        avgPx: String(lp.entry_price || 0),
+        markPx: String(lp.mark_px || lp.markPx || ''),
+        upl: lp.upl ?? lp.unrealized_pnl ?? '',
+        uplRatio: lp.upl_ratio ?? '',
+        lever: lp.leverage ? String(lp.leverage) : '',
+        notional: Number(tm?.notional || 0),
+        stop: tm?.stop,
+        entry_ts: tm?.ts,
+        trend_live: !!tm,
+        account_mode: 'live',
+        bot: tm ? 'Daily Trend' : (lp.bot || 'LIVE'),
+        readonly: true,
       })
     }
+    return result
+  }, [liveStatus?.open_positions, trendMirrorByCoin])
 
-    // 2. Closed trades — from combined trade log, skip 'open' and 'tp1' (partial closes)
-    for (const t of allTrades) {
-      const r = (t.reason || '').toLowerCase()
-      if (r === 'open') continue   // covered by live positions above
-      if (r === 'tp1') continue    // partial close — position row updates in-place
-      rows.push({
-        type: 'closed',
-        time: t.exit_time || t.entry_time || '',
-        symbol: t.inst_id?.replace('-USDT-SWAP', '') || '',
-        inst_id: t.inst_id,
-        side: t.side,
-        entry: t.entry_px,
-        exit: t.exit_px,
-        pnl: parseFloat(t.pnl || 0),
-        reason: r,
-        stage: null,
-        bot: t.bot,
-      })
+  // One list for the single «Открытые позиции» panel: PAPER + LIVE + DEMO.
+  const displayPositions = useMemo(
+    () => [...paperPositions, ...mirrorPositions, ...demoPositions],
+    [paperPositions, mirrorPositions, demoPositions]
+  )
+  const pnlTz = pnl?.pnl_tz || pnl?.timezone || 'Europe/Moscow'
+  // ── Single source: /api/pnl (pnl_engine, epoch 2026-09-01) ──
+  const wantPnlMode = demoMode ? 'demo' : 'live'
+  const pnlModeOk = (() => {
+    const m = String(pnl?.account_mode || '').toLowerCase()
+    // Live: require explicit live - missing mode = treat as not ready (show 0)
+    if (!demoMode) return m === 'live'
+    // Demo: demo or untagged legacy payload
+    return !m || m === 'demo'
+  })()
+
+
+  // Single source of truth: /api/pnl engine (epoch 2026-09-01).
+  // Never sum exchange rows client-side - that path mixed untagged/legacy rows.
+  const pnlTotal = (() => {
+    if (!pnlModeOk) return 0
+    if (pnl && pnl.total != null) return Number(pnl.total)
+    return 0
+  })()
+  const pnlDay = (() => {
+    if (!pnlModeOk) return 0
+    if (pnl && pnl['1d'] != null) return Number(pnl['1d'])
+    return 0
+  })()
+
+  // Exchange positions that no live-mirror trade owns (manual or lost claim).
+  // Only meaningful in live view: in demo view the list is a different account.
+  const orphanPositions = useMemo(() => {
+    if (demoMode) return []
+    const managed = new Set()
+    for (const p of (liveStatus?.open_positions || [])) {
+      const inst = p.inst_id || p.instId || (p.coin ? `${String(p.coin).toUpperCase()}-USDT-SWAP` : '')
+      if (!inst) continue
+      const side = (p.side || p.pos_side || 'long').toLowerCase() === 'short' ? 'short' : 'long'
+      managed.add(`${inst}|${side}`)
+      managed.add(`${String(inst).replace('-USDT-SWAP', '')}|${side}`)
     }
-
-    // Open first (sorted by time desc), then closed
-    rows.sort((a, b) => {
-      if (a.type === 'open' && b.type !== 'open') return -1
-      if (a.type !== 'open' && b.type === 'open') return 1
-      return (b.time || '').localeCompare(a.time || '')
+    return (positions || []).filter((p) => {
+      const posSz = Math.abs(parseFloat(p.pos || p.size || 0))
+      if (!posSz) return false
+      if (p.bot) return false
+      const side = (p.posSide || 'long').toLowerCase() === 'short' ? 'short' : 'long'
+      const inst = p.instId || p.inst_id || ''
+      if (!inst) return false
+      return !managed.has(`${inst}|${side}`)
+        && !managed.has(`${String(inst).replace('-USDT-SWAP', '')}|${side}`)
     })
-    return rows
-  }, [momentumStatus?.open_positions, impulseStatus?.open_positions, validationStatus?.open_positions, allTrades])
+  }, [positions, liveStatus?.open_positions, demoMode])
 
-  // Keep allTrades for summary stats (closed only)
-  const closedTrades = useMemo(() =>
-    allTrades.filter(t => {
-      const r = (t.reason || '').toLowerCase()
-      return r !== 'open' && r !== 'tp1'
-    })
-  , [allTrades])
-
-  // Filtered active trades
-  const filteredTrades = useMemo(() => {
-    return activeTrades.filter(t => {
-      if (filterPair !== 'Все') {
-        const pair = (t.inst_id || t.symbol || '').toUpperCase()
-        if (!pair.includes(filterPair)) return false
-      }
-      const pnlVal = parseFloat(t.pnl || 0)
-      if (filterResult === 'win' && pnlVal < 0) return false
-      if (filterResult === 'loss' && pnlVal >= 0) return false
-      if (filterReason !== 'all') {
-        if (t.type === 'open') {
-          if (filterReason !== 'open') return false
-        } else {
-          if ((t.reason || '').toLowerCase() !== filterReason) return false
-        }
-      }
-      return true
-    })
-  }, [activeTrades, filterPair, filterResult, filterReason])
-
-  // Sparkline data for golden-zone MetricCards (stable random 10-point trends)
-  const sparkData = useMemo(() =>
-    Array.from({ length: 10 }, () =>
-      Array.from({ length: 10 }, () => Math.random() * 100)
-    )
-  , [])
-
-  // Summary stats for visible trades (closed only for PnL counts)
-  const tradesSummary = useMemo(() => {
-    const visible = (filteredTrades.length > 0 ? filteredTrades : activeTrades).slice(0, 5)
-    const withPnl = visible.filter(t => t.pnl != null)
-    const totalPnl = withPnl.reduce((s, t) => s + parseFloat(t.pnl || 0), 0)
-    const wins = withPnl.filter(t => parseFloat(t.pnl || 0) >= 0).length
-    const losses = withPnl.filter(t => parseFloat(t.pnl || 0) < 0).length
-    return { totalPnl, wins, losses, count: visible.length }
-  }, [filteredTrades, activeTrades])
-
-  // Synthetic BTC sparkline (visual only) — btcChange is now declared above
-  const btcSparkData = useMemo(() => {
-    const isUp = parseFloat(btcChange) >= 0
-    return Array.from({ length: 10 }, (_, i) =>
-      isUp ? 50 - i * 2 + Math.random() * 4 : 50 + i * 2 + Math.random() * 4
-    )
-  }, [btcChange])
-
-  const formatUptime = (s) => {
-    const h = Math.floor(s / 3600)
-    const m = Math.floor((s % 3600) / 60)
-    const sec = s % 60
-    return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}:${String(sec).padStart(2, '0')}`
-  }
 
   const handleClosePosition = async (p) => {
-    const posId = `${p.instId}_${p.posSide}`
+    const mode = String(p.account_mode || 'demo').toLowerCase() === 'live' ? 'live' : 'demo'
+    const posId = `${p.instId}_${p.posSide}_${mode}`
+    if (mode === 'live') {
+      const ok = window.confirm('Закрыть позицию на LIVE-счёте? Это реальное закрытие на бирже.')
+      if (!ok) return
+    }
     setClosing(posId)
     try {
-      await api.closePosition(p.instId, p.posSide, p.pos, p.mgnMode || 'cross')
+      // Pass posSide ONLY when it's a valid OKX value from the position data.
+      // p.side is the strategy's internal view ('long'/'short') and must NOT
+      // be used - on net-mode accounts OKX rejects it with error 51011.
+      const okxPosSide = ['net', 'long', 'short'].includes(String(p.posSide || '')) ? p.posSide : undefined
+      // Use user endpoint for regular users, admin endpoint for owner (guest)
+      if (isGuest) {
+        await api.closePosition(
+          p.instId,
+          okxPosSide,
+          p.pos || p.size,
+          p.mgnMode || 'cross',
+          mode,
+        )
+      } else {
+        await api.closePositionMe(
+          p.instId,
+          okxPosSide,
+          p.pos || p.size,
+          p.mgnMode || 'cross',
+        )
+      }
       loadData()
-    } catch (e) { alert(t('dash.error') + e.message) }
+    } catch (e) { alert((t('dash.error') || 'Ошибка: ') + (e.message || e)) }
     finally { setClosing(null) }
   }
 
+  const handleCloseAll = async (mode) => {
+    const label = mode === 'live' ? 'LIVE' : 'DEMO'
+    if (mode === 'live') {
+      const ok = window.confirm(`Закрыть ВСЕ позиции на LIVE-счёте? Это необратимо.`)
+      if (!ok) return
+    }
+    setClosingAll(mode)
+    try {
+      // Use user endpoint for regular users, admin endpoint for owner (guest)
+      const r = isGuest
+        ? await api.closeAllPositions(mode)
+        : await api.closeAllPositionsMe()
+      const closed = (r.results || []).filter(x => x.ok).length
+      const total = (r.results || []).length
+      if (closed < total) {
+        const fails = (r.results || []).filter(x => !x.ok).map(x => `${x.instId}: ${x.msg}`).join('; ')
+        alert(`Закрыто ${closed}/${total}. Ошибки: ${fails}`)
+      } else {
+        alert(`Все позиции закрыты (${closed})`)
+      }
+      loadData()
+    } catch (e) { alert((t('dash.error') || 'Ошибка: ') + (e.message || e)) }
+    finally { setClosingAll(null) }
+  }
+
+  const handleReconcile = async () => {
+    setReconcileOpen(true)
+    setReconcileLoading(true)
+    setReconcileError('')
+    setReconcileResult(null)
+    try {
+      const r = await api.pnlReconcile()
+      setReconcileResult(r)
+    } catch (e) {
+      setReconcileError(e.message || String(e))
+    } finally {
+      setReconcileLoading(false)
+    }
+  }
+
+  // UX badges (Phase 5)
+  const dataAgeSec = dataFreshAt ? Math.floor((Date.now() - dataFreshAt) / 1000) : null
+  const dataStale = dataAgeSec != null && dataAgeSec > 90
+  const claimMissing = (orphanPositions || []).length > 0
+  const pnlSource = pnl?.source || ''
+  const fundingNote = Number(pnl?.funding || 0)
+
+  // LIVE numbers: prefer Mirror status (engine+bills), then /api/pnl?mode=live
+  const liveConnected = !!(liveStatus?.connected)
+  const liveUnreal = Number(liveStatus?.unrealized_pnl ?? liveStatus?.unrealized ?? 0)
+  const liveToday = Number(
+    liveStatus?.session_pnl ?? liveStatus?.pnl_1d ?? livePnl?.['1d'] ?? 0,
+  )
+  const liveTotal = Number(
+    liveStatus?.total_pnl ?? liveStatus?.strategy_realized ?? livePnl?.total ?? 0,
+  )
+  const liveEquity = Number(liveStatus?.equity ?? 0)
+
+  const dualPnlNode = (demoVal, liveVal, { forceSigned = true } = {}) => {
+    const one = (v) => {
+      const n = Number(v)
+      if (v == null || Number.isNaN(n)) return '-'
+      const abs = Math.abs(n).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })
+      if (!forceSigned && n === 0) return `$${abs}`
+      return `${n >= 0 ? '+' : '−'}$${abs}`
+    }
+    const cls = (v) => {
+      const n = Number(v)
+      if (v == null || Number.isNaN(n) || n === 0) return 'text-[var(--txt-secondary)]'
+      return n > 0 ? 'text-[var(--profit)]' : 'text-[var(--loss)]'
+    }
+    return (
+      <span className="inline-flex items-baseline gap-0.5 flex-wrap mono leading-tight">
+        <span className={cls(demoVal)} title="Демо">{one(demoVal)}</span>
+        <span className="text-[var(--txt-muted)] font-normal text-[0.85em]">/</span>
+        <span className={liveConnected ? cls(liveVal) : 'text-[var(--txt-muted)]'} title="Лайф">
+          {liveConnected ? one(liveVal) : '-'}
+        </span>
+      </span>
+    )
+  }
+
+
+
   const fmt = (v, d = 2) => v != null ? v.toFixed(d) : '---'
-  const fmtUsd = (v) => v != null ? `$${Math.abs(v).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}` : '---'
-  const fmtTime = (ts) => fmtTs(ts, locale)
+
+  // ── Card view models ────────────────────────────────────────────────
+  const trendRunning = !!trendStatus?.running
+  const trendEnabled = trendStatus?.enabled !== false && !trendStatus?.reason
+  const trendPnl = Number(trendStatus?.realized_pnl ?? 0)
+  const trendRet = Number(trendStatus?.return_pct ?? 0)
+  const trendWr = trendStatus?.win_rate_pct
+  const trendRisk = trendStatus?.risk_per_trade_pct
+  const trendGate = trendStatus?.regime_symbol ? `${trendStatus.regime_symbol} ${trendStatus.regime_ma}d` : '—'
+  const regimeOn = trendStatus?.regime_ok
+  const regimeClose = trendStatus?.regime_close
+  const regimeMaValue = trendStatus?.regime_ma_value
+  const lastBarTs = Number(trendStatus?.last_bar_ts || 0)
+  const lastTradeTs = Number(trendStatus?.last_trade_ts || 0)
+  // Why the book (and therefore the LIVE mirror) is quiet right now.
+  const idleNote = trendStatus?.regime_symbol ? (
+    <div className="space-y-0.5">
+      {regimeOn === false ? (
+        <div className="text-amber-400">
+          Гейт выключен: {trendStatus.regime_symbol} {priceStr(regimeClose)} ниже MA{trendStatus.regime_ma} {priceStr(regimeMaValue)} — новые входы запрещены.
+        </div>
+      ) : regimeOn === true ? (
+        <div className="text-[var(--profit)]">
+          Гейт включён: {trendStatus.regime_symbol} {priceStr(regimeClose)} выше MA{trendStatus.regime_ma} {priceStr(regimeMaValue)}.
+        </div>
+      ) : null}
+      <div className="mono">
+        {lastBarTs ? `последний бар ${dayStr(lastBarTs)}` : 'бар ещё не получен'}
+        {lastTradeTs ? ` · последняя сделка ${dayStr(lastTradeTs)}` : ' · сделок ещё не было'}
+      </div>
+    </div>
+  ) : null
+  const trendSource = trendStatus?.source === 'binance' ? 'Binance' : 'OKX'
+  const trendSince = trendStatus?.live_since ? new Date(Number(trendStatus.live_since)).toLocaleDateString() : null
+  const trendSinceMs = Number(trendStatus?.live_since || 0)
+  const isPreLive = (tr) => {
+    if (!trendSinceMs) return false
+    const ms = Number(tr.exit_ts ?? tr.ts ?? 0)
+    return Number.isFinite(ms) && ms > 0 && ms < trendSinceMs
+  }
+  const paperHistory = trendTrades.slice(0, 10)
+  const paperBacktestCount = paperHistory.filter(isPreLive).length
+  const trendCount = trendStatus?.trades ?? trendTrades.length
+  const mirror = trendStatus?.mirror || {}
+  const mirrorTrades = mirror.trades || []
+  const mirrorHistory = mirrorTrades.slice(0, 10)
+  const mirrorArmed = !!mirror.live_enabled
+  const mirrorClientReady = !!mirror.client_ready
+  const mirrorMaxOrder = Number(mirror.max_notional ?? mirror.limits?.max_notional ?? 0)
+  const mirrorMaxTotal = Number(mirror.max_total_notional ?? mirror.limits?.max_total_notional ?? 0)
+  const mirrorDailyCap = Number(mirror.daily_cap ?? mirror.limits?.daily_cap ?? 0)
+  const mirrorOrdersToday = Number(mirror.orders_today ?? 0)
 
   return (
-    <div className="h-full flex flex-col p-4 gap-3 overflow-hidden">
+    <div className="dash-root h-full flex flex-col p-3 md:p-4 gap-3 overflow-y-auto">
 
       {!connected && (
         <div className="flex-shrink-0 flex items-center gap-2 px-3 py-2 rounded-lg border border-[var(--loss)]/30 bg-[var(--loss-dim)] text-2xs text-[var(--loss)]">
@@ -386,647 +712,319 @@ export default function Dashboard({ health, connected, isGuest, demoMode }) {
         </div>
       )}
 
-      {/* ═══ GOLDEN ZONE — Key Metrics ═══ */}
-      <div data-tour="metrics" className="flex-shrink-0 grid grid-cols-2 md:grid-cols-3 lg:grid-cols-6 gap-3">
-        <MetricCard
-          label={t('dash.balance')}
-          value={<AnimatedValue>{totalEquity ? `$${totalEquity.toLocaleString()}` : '---'}</AnimatedValue>}
-          mono
-          tip={t('dash.balance_tip')}
-          sparkData={sparkData[0]}
-        />
-        <MetricCard
-          label={t('dash.unrealized')}
-          value={
-            <AnimatedValue className={unrealizedPnl >= 0 ? 'text-[var(--profit)]' : 'text-[var(--loss)]'}>
-              {unrealizedPnl >= 0 ? `+$${fmt(unrealizedPnl)}` : `-$${fmt(Math.abs(unrealizedPnl))}`}
-            </AnimatedValue>
-          }
-          changeType={unrealizedPnl >= 0 ? 'positive' : 'negative'}
-          mono
-          tip={t('dash.unrealized_tip')}
-          sparkData={sparkData[1]}
-        />
-        <MetricCard
-          label={t('dash.pnl_day')}
-          value={
-            <AnimatedValue className={pnlDay >= 0 ? 'text-[var(--profit)]' : 'text-[var(--loss)]'}>
-              {pnlDay >= 0 ? `+$${fmt(pnlDay)}` : `-$${fmt(Math.abs(pnlDay))}`}
-            </AnimatedValue>
-          }
-          changeType={pnlDay >= 0 ? 'positive' : 'negative'}
-          mono
-          tip={t('dash.pnl_day_tip')}
-          sparkData={sparkData[2]}
-        />
-        <MetricCard
-          label={t('dash.pnl_week')}
-          value={
-            <AnimatedValue className={pnlWeek >= 0 ? 'text-[var(--profit)]' : 'text-[var(--loss)]'}>
-              {pnlWeek >= 0 ? `+$${fmt(pnlWeek)}` : `-$${fmt(Math.abs(pnlWeek))}`}
-            </AnimatedValue>
-          }
-          changeType={pnlWeek >= 0 ? 'positive' : 'negative'}
-          mono
-          tip={t('dash.pnl_week_tip')}
-          sparkData={sparkData[3]}
-        />
-        <MetricCard
-          label={t('dash.total_pnl')}
-          value={
-            <div className="flex flex-col gap-0.5">
-              <AnimatedValue className={pnlTotal >= 0 ? 'text-[var(--profit)]' : 'text-[var(--loss)]'}>
-                {pnlTotal >= 0 ? `+$${fmt(pnlTotal)}` : `-$${fmt(Math.abs(pnlTotal))}`}
-              </AnimatedValue>
-              {pnlByBot.length > 0 && (
-                <div className="text-[0.6rem] leading-tight text-[var(--txt-muted)]">
-                  {pnlByBot.map((b, i) => (
-                    <div key={b.name} className="flex items-center gap-1">
-                      <span className="text-[var(--txt-secondary)]">{b.name}:</span>
-                      <span className={`mono font-medium ${b.val >= 0 ? 'text-[var(--profit)]' : 'text-[var(--loss)]'}`}>
-                        {b.val >= 0 ? '+' : ''}{b.val.toFixed(2)}
-                      </span>
-                    </div>
-                  ))}
-                </div>
-              )}
-            </div>
-          }
-          changeType={pnlTotal >= 0 ? 'positive' : 'negative'}
-          mono
-          tip={t('dash.total_pnl_tip')}
-          sparkData={sparkData[4]}
-        />
-        <MetricCard
-          label={t('dash.positions_count')}
-          value={<AnimatedValue>{positions.length}</AnimatedValue>}
-          mono
-          tip={t('dash.positions_count_tip')}
-          sparkData={sparkData[5]}
-        />
+      {/* === Status strip === */}
+      <div className="dash-status-strip flex-shrink-0 flex flex-wrap items-center gap-2 px-1">
+        <span
+          className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-2xs border ${
+            !connected
+              ? 'border-[var(--loss)]/40 bg-[var(--loss-dim)] text-[var(--loss)]'
+              : dataStale
+                ? 'border-[var(--warn)]/40 bg-[var(--warn-dim)] text-[var(--warn)]'
+                : 'border-[var(--border)] bg-[var(--surface)] text-[var(--txt-muted)]'
+          }`}
+          title={dataFreshAt ? `Обновлено ${new Date(dataFreshAt).toLocaleTimeString()}` : 'Нет данных'}
+        >
+          <Clock size={11} />
+          {!connected ? 'Нет связи' : dataStale ? `Данные устарели · ${dataAgeSec}с` : dataAgeSec != null ? `Свежие · ${dataAgeSec}с` : 'Загрузка…'}
+        </span>
+
+        {claimMissing && (
+          <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-2xs border border-[var(--loss)]/40 bg-[var(--loss-dim)] text-[var(--loss)]" title="Позиции на бирже без claim стратегии">
+            <ShieldAlert size={11} />
+            Без стратегии: {orphanPositions.length}
+          </span>
+        )}
+
+        {pnlSource && (
+          <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-2xs border border-[var(--border)] text-[var(--txt-muted)]" title="Источник расчёта PnL">
+            PnL: {String(pnlSource).slice(0, 24)}
+            {pnl?.pnl_tz ? ` · ${pnl.pnl_tz}` : ''}
+          </span>
+        )}
+
+        {fundingNote !== 0 && (
+          <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-2xs border border-[var(--border)] text-[var(--txt-muted)]" title="Funding - уровень аккаунта, не фильтр стратегий">
+            Funding (acc): {fundingNote >= 0 ? '+' : ''}{fmt(fundingNote)}
+          </span>
+        )}
+
+        {!isGuest && (
+          <button
+            type="button"
+            onClick={handleReconcile}
+            className="ml-auto inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-2xs font-semibold border border-[var(--border)] bg-[var(--surface)] text-[var(--txt-secondary)] hover:border-[var(--info)] hover:text-[var(--info)] active:opacity-80"
+            title="Сверить strategy PnL с bills OKX"
+          >
+            <RefreshCw size={12} className={reconcileLoading ? 'animate-spin' : ''} />
+            Сверка OKX
+          </button>
+        )}
       </div>
 
-      {/* ═══ Цены — компактная панель ═══ */}
-      <div className="panel flex-shrink-0">
-        <div className="panel-header">
-          <span className="text-[var(--txt-muted)]">{t('dash.prices')}</span>
-          <Tip text={t('dash.prices_tip')} />
-        </div>
-        <div className="flex flex-wrap items-center gap-x-4 gap-y-1 px-3 py-1.5">
-          {PRICE_COINS.map((coin) => {
-            const tk = coin === 'BTC' ? ticker : tickers[coin]
-            const price = tk ? parseFloat(tk.last) : 0
-            const change = tk ? change24hPct(tk) : 0
-            const isUp = change >= 0
-            const priceStr = price ? `$${price.toLocaleString(undefined, { maximumFractionDigits: price >= 1000 ? 0 : 2 })}` : '---'
-            const changeStr = `${isUp ? '▲' : '▼'}${Math.abs(change).toFixed(2)}%`
-            return (
-              <span key={coin} className="flex items-center gap-1.5 py-1 coin-ticker">
-                <span className="text-xs font-semibold text-[var(--txt-secondary)]">{coin}</span>
-                <span className="text-xs mono text-[var(--txt)]">{priceStr}</span>
-                <span className={`text-2xs mono ${isUp ? 'text-[var(--profit)]' : 'text-[var(--loss)]'}`}>{changeStr}</span>
-              </span>
+      {/* Reconcile panel */}
+      {reconcileOpen && (
+        <div className="flex-shrink-0 rounded-xl border border-[var(--border)] bg-[var(--surface)] p-3 text-2xs space-y-2">
+          <div className="flex items-center justify-between">
+            <span className="font-semibold text-[var(--txt)]">Сверка PnL с OKX</span>
+            <button type="button" className="text-[var(--txt-muted)] hover:text-[var(--txt)]" onClick={() => setReconcileOpen(false)}>Закрыть</button>
+          </div>
+          {reconcileLoading && <div className="text-[var(--txt-muted)]">Запрос bills / positions…</div>}
+          {reconcileError && <div className="text-[var(--loss)]">{reconcileError}</div>}
+          {reconcileResult && !reconcileLoading && (() => {
+            const d = reconcileResult.dashboard || {}
+            const strategy = Number(d.realized_tagged ?? reconcileResult.dashboard_total ?? 0)
+            const okxTrade = Number(reconcileResult.okx_trade_pnl ?? 0)
+            const tagged = Number(reconcileResult.okx_tagged_pnl ?? 0)
+            const untagged = Number(reconcileResult.okx_untagged_pnl ?? 0)
+            const gap = Number(
+              reconcileResult.gap_tagged
+              ?? reconcileResult.gap
+              ?? (tagged - strategy)
             )
-          })}
+            const fund = Number(d.funding ?? reconcileResult.funding ?? 0)
+            const uplD = Number(d.unrealized ?? 0)
+            const uplO = Number(reconcileResult.okx_upl ?? reconcileResult.unrealized_okx ?? 0)
+            return (
+            <div className="grid grid-cols-2 md:grid-cols-4 gap-2">
+              <div className="p-2 rounded-lg bg-[var(--bg)]">
+                <div className="text-[var(--txt-muted)]">Strategy realized</div>
+                <div className="mono font-semibold text-[var(--txt)]">{fmt(strategy)}</div>
+              </div>
+              <div className="p-2 rounded-lg bg-[var(--bg)]">
+                <div className="text-[var(--txt-muted)]">OKX tagged bills</div>
+                <div className="mono font-semibold text-[var(--txt)]">{fmt(tagged)}</div>
+              </div>
+              <div className="p-2 rounded-lg bg-[var(--bg)]">
+                <div className="text-[var(--txt-muted)]">Untagged OKX</div>
+                <div className="mono font-semibold text-[var(--txt)]">{fmt(untagged)}</div>
+              </div>
+              <div className="p-2 rounded-lg bg-[var(--bg)]">
+                <div className="text-[var(--txt-muted)]">Gap (tagged − strategy)</div>
+                <div className={`mono font-semibold ${gap >= 0 ? 'text-[var(--profit)]' : 'text-[var(--loss)]'}`}>
+                  {fmt(gap)}
+                </div>
+              </div>
+              <div className="p-2 rounded-lg bg-[var(--bg)]">
+                <div className="text-[var(--txt-muted)]">UPL dash / OKX</div>
+                <div className="mono text-[var(--txt)]">{fmt(uplD)} / {fmt(uplO)}</div>
+              </div>
+              <div className="p-2 rounded-lg bg-[var(--bg)]">
+                <div className="text-[var(--txt-muted)]">Funding (account)</div>
+                <div className="mono text-[var(--txt)]">{fmt(fund)}</div>
+              </div>
+              <div className="p-2 rounded-lg bg-[var(--bg)] col-span-2">
+                <div className="text-[var(--txt-muted)]">Статус</div>
+                <div className={`font-semibold ${reconcileResult.ok ? 'text-[var(--profit)]' : 'text-[var(--warn)]'}`}>
+                  {reconcileResult.ok ? 'Согласовано' : 'Есть расхождения - проверьте untagged / claims'}
+                </div>
+              </div>
+            </div>
+            )
+          })()}
+        </div>
+      )}
+
+      {/* === KPI strip - one line, no boxes === */}
+      <div className="dash-kpi flex-shrink-0 flex flex-wrap items-stretch gap-x-6 gap-y-2 px-1">
+        <div className="min-w-[8.5rem]">
+          <div className="text-[0.6rem] uppercase tracking-wider text-[var(--txt-muted)]">Equity · демо / лайф</div>
+          <div className="mono text-lg md:text-xl font-bold text-[var(--txt)] leading-tight">
+            {totalEquity ? `$${Number(totalEquity).toLocaleString(undefined, { maximumFractionDigits: 0 })}` : '—'}
+            <span className="mx-1 text-[var(--txt-muted)] font-normal">/</span>
+            <span className={liveConnected ? '' : 'text-[var(--txt-muted)]'}>
+              {liveConnected && liveEquity ? `$${liveEquity.toLocaleString(undefined, { maximumFractionDigits: 0 })}` : '—'}
+            </span>
+          </div>
+        </div>
+        <div className="w-px bg-[var(--border)] self-stretch hidden sm:block" />
+        <div className="min-w-[8.5rem]">
+          <div className="text-[0.6rem] uppercase tracking-wider text-[var(--txt-muted)]">Общий PnL · демо / лайф</div>
+          <div className="text-lg md:text-xl font-bold leading-tight">{dualPnlNode(pnlTotal, liveTotal)}</div>
+        </div>
+        <div className="w-px bg-[var(--border)] self-stretch hidden sm:block" />
+        <div className="min-w-[8rem]">
+          <div className="text-[0.6rem] uppercase tracking-wider text-[var(--txt-muted)]">PnL за день · демо / лайф</div>
+          <div className="text-lg md:text-xl font-bold leading-tight">{dualPnlNode(pnlDay, liveToday)}</div>
+        </div>
+        <div className="w-px bg-[var(--border)] self-stretch hidden sm:block" />
+        <div className="min-w-[7rem]">
+          <div className="text-[0.6rem] uppercase tracking-wider text-[var(--txt-muted)]">Открыто · бумага / лайф</div>
+          <div className="mono text-lg md:text-xl font-bold leading-tight">
+            <span className="text-amber-400">{paperPositions.length}</span>
+            <span className="mx-1 text-[var(--txt-muted)] font-normal">/</span>
+            <span className="text-[var(--profit)]">{mirrorPositions.length}</span>
+          </div>
         </div>
       </div>
 
-      {/* ═══ MAIN GRID 65/35 ═══ */}
-      <div className="flex-1 grid grid-cols-1 lg:grid-cols-[1fr_380px] gap-3 min-h-0 main-grid">
+      {/* === Two engine cards: OPEN + HISTORY inside each === */}
+      <div className="grid grid-cols-1 lg:grid-cols-2 gap-3 items-start">
 
-        {/* ═══ LEFT — Positions + Trades ═══ */}
-        <div className="flex flex-col gap-3 min-h-0 overflow-hidden">
-
-          {/* Open Positions */}
-          <div className="panel flex-1 flex flex-col min-h-0">
-            <div className="panel-header">
-              <Zap size={13} className="text-[var(--profit)]" />
-              {t('dash.open_positions')}
-              <span className="ml-auto text-[var(--txt-muted)]">{positions.length}</span>
+        {/* Daily Trend · PAPER */}
+        <div className="panel flex flex-col !border-amber-500/25">
+          <div className="flex items-start gap-3 px-4 py-3">
+            <TrendingUp size={16} className="text-amber-400 mt-0.5 flex-shrink-0" />
+            <div className="min-w-0 flex-1">
+              <div className="flex items-center gap-2 flex-wrap">
+                <span className="font-bold text-sm text-[var(--txt)]">Daily Trend</span>
+                <span className="badge bg-amber-500/15 text-amber-400">PAPER</span>
+                <span className={`inline-flex items-center gap-1 text-2xs ${trendRunning ? 'text-[var(--profit)]' : 'text-[var(--txt-muted)]'}`}>
+                  <span className={`w-1.5 h-1.5 rounded-full ${trendRunning ? 'bg-[var(--profit)]' : 'bg-[var(--txt-muted)]'}`} />
+                  {trendRunning ? t('dash.running') : (trendEnabled ? t('dash.stopped') : 'OFF')}
+                </span>
+              </div>
+              <div className="mt-1 flex flex-wrap gap-x-3 gap-y-0.5 text-2xs text-[var(--txt-muted)] mono">
+                <span>сделок <span className="text-[var(--txt)]">{trendCount}</span></span>
+                <span>WR <span className="text-[var(--txt)]">{trendWr != null ? `${trendWr}%` : '—'}</span></span>
+                <span>риск <span className="text-[var(--txt)]">{trendRisk != null ? `${Number(trendRisk).toFixed(2)}%` : '—'}</span></span>
+                <span>гейт <span className="text-[var(--txt)]">{trendGate}</span></span>
+              </div>
             </div>
-            <div className="flex-1 overflow-auto">
-              {loading ? (
-                <div className="flex items-center justify-center py-12"><Loader /></div>
-              ) : positions.length === 0 ? (
-                <EmptyState icon={Zap} text={t('dash.no_positions')} sub={t('dash.positions_hint')} />
-              ) : (
-                <table className="data-table">
-                  <thead>
-                    <tr>
-                      <th>{t('dash.pair')}</th>
-                      <th>Bot</th>
-                      <th className="text-right">{t('dash.size')}</th>
-                      <th className="text-right">{t('dash.entry')}</th>
-                      <th className="text-right">{t('dash.mark')}</th>
-                      <th className="text-right">PnL</th>
-                      <th className="text-right">ROE</th>
-                      {isAdmin(isGuest) ? null : <th className="text-right"></th>}
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {positions.map((p, i) => {
-                      const upl = parseFloat(p.upl || 0)
-                      const roe = parseFloat(p.uplRatio || 0) * 100
-                      const posId = `${p.instId}_${p.posSide}`
-                      const botName = p.bot || ''
-                      const botBadge = botName === 'Momentum'
-                        ? { label: 'MOM', cls: 'bg-blue-500/20 text-blue-400 border border-blue-500/30' }
-                        : botName === 'Impulse'
-                        ? { label: 'IMP', cls: 'bg-violet-500/20 text-violet-400 border border-violet-500/30' }
-                        : botName
-                        ? { label: String(botName).slice(0, 3).toUpperCase(), cls: 'bg-white/10 text-[var(--txt-secondary)] border border-white/10' }
-                        : { label: '—', cls: 'text-[var(--txt-muted)]' }
-                      const mgnRatio = parseFloat(p.mgnRatio || 0)
-                      const riskCls = !mgnRatio ? ''
-                        : mgnRatio < 2 ? 'text-[var(--loss)]'
-                        : mgnRatio < 5 ? 'text-[var(--warn)]'
-                        : 'text-[var(--txt-muted)]'
-                      const side = (p.posSide || '').toLowerCase()
-                      const lever = p.lever ? `${p.lever}x` : ''
-                      return (
-                        <tr key={i} style={{
-                          background: upl >= 0
-                            ? 'linear-gradient(90deg, rgba(0,255,136,0.06) 0%, transparent 50%)'
-                            : 'linear-gradient(90deg, rgba(255,51,102,0.06) 0%, transparent 50%)',
-                          boxShadow: `inset 2px 0 0 ${upl >= 0 ? 'rgba(0,255,136,0.4)' : 'rgba(255,51,102,0.4)'}`,
-                        }}>
-                          <td className="text-[var(--txt)] font-medium">
-                            <div className="flex flex-col gap-0.5">
-                              <span>{p.instId?.replace('-USDT-SWAP', '')}</span>
-                              <span className="text-2xs text-[var(--txt-muted)] flex items-center gap-1.5">
-                                {side && (
-                                  <span className={side === 'long' ? 'text-[var(--profit)]' : side === 'short' ? 'text-[var(--loss)]' : ''}>
-                                    {side.toUpperCase()}
-                                  </span>
-                                )}
-                                {lever && <span>{lever}</span>}
-                                {mgnRatio > 0 && (
-                                  <span className={riskCls} title={t('dash.margin_ratio_tip')}>
-                                    MR {mgnRatio >= 100 ? mgnRatio.toFixed(0) : mgnRatio.toFixed(1)}
-                                  </span>
-                                )}
-                              </span>
-                            </div>
-                          </td>
-                          <td><span className={`text-2xs font-bold px-1.5 py-0.5 rounded ${botBadge.cls}`}>{botBadge.label}</span></td>
-                          <td className="text-right mono">{parseFloat(p.pos).toFixed(3)}</td>
-                          <td className="text-right mono">${parseFloat(p.avgPx).toLocaleString()}</td>
-                          <td className="text-right mono">${parseFloat(p.markPx).toLocaleString()}</td>
-                          <td className={`text-right mono font-semibold ${upl >= 0 ? 'text-[var(--profit)]' : 'text-[var(--loss)]'}`}>
-                            {upl >= 0 ? '+' : ''}{upl.toFixed(2)}
-                          </td>
-                          <td className={`text-right mono ${roe >= 0 ? 'text-[var(--profit)]' : 'text-[var(--loss)]'}`}>
-                            {roe.toFixed(2)}%
-                          </td>
-                          {!isGuest && (
-                            <td className="text-right">
-                              <button
-                                className="btn btn-danger btn-sm"
-                                onClick={() => handleClosePosition(p)}
-                                disabled={closing === posId}
-                              >
-                                {closing === posId ? <Loader /> : <XCircle size={11} />}
-                                {t('dash.close')}
-                              </button>
-                            </td>
-                          )}
-                        </tr>
-                      )
-                    })}
-                  </tbody>
-                </table>
-              )}
+            <div className="text-right flex-shrink-0">
+              <div className={`mono text-xl font-bold leading-tight ${trendRet >= 0 ? 'text-[var(--profit)]' : 'text-[var(--loss)]'}`}>
+                {trendRet >= 0 ? '+' : ''}{trendRet.toFixed(2)}%
+              </div>
+              <div className={`mono text-2xs ${trendPnl >= 0 ? 'text-[var(--profit)]' : 'text-[var(--loss)]'}`}>
+                {trendPnl >= 0 ? '+' : '−'}${Math.abs(trendPnl).toFixed(2)}
+              </div>
             </div>
           </div>
 
-          {/* Trades — one row per position */}
-          <div className="panel flex-1 flex flex-col min-h-0">
-            <div className="panel-header">
-              <Activity size={13} className="text-accent-purple" />
-              {t('dash.trades')}
-              <div className="ml-auto flex gap-1">
-                {['all', 'win', 'loss'].map(f => (
-                  <Chip key={f} active={filterResult === f} onClick={() => setFilterResult(f)}>
-                    {f === 'all' ? t('dash.all') : f === 'win' ? t('dash.profit') : t('dash.loss')}
-                  </Chip>
-                ))}
-              </div>
+          <SectionHead label={t('dash.open_positions')} count={paperPositions.length} />
+          {paperPositions.length === 0 ? (
+            <div className="px-4 py-3 text-2xs text-[var(--txt-muted)] space-y-1">
+              <div>{loading ? 'Загрузка…' : 'Нет открытых позиций. Вход — на закрытии дневного бара (00:00 UTC).'}</div>
+              {!loading && idleNote}
             </div>
-            {activeTrades.length > 0 && (
-              <div className="flex items-center gap-4 px-4 py-2 text-2xs bg-[var(--bg)] border-b border-[var(--border)]">
-                <span className="text-[var(--txt-muted)]">
-                  {t('dash.shown')} <span className="mono text-[var(--txt)] font-medium">{tradesSummary.count}</span>
-                </span>
-                <span className="text-[var(--txt-muted)]">
-                  {t('dash.total_pnl')} <span className={`mono font-bold ${pnlTotal >= 0 ? 'text-[var(--profit)]' : 'text-[var(--loss)]'}`}>{pnlTotal >= 0 ? '+' : ''}{pnlTotal.toFixed(2)}</span>
-                  {pnlByBot.length > 0 && (
-                    <span className="ml-1 text-[0.6rem] text-[var(--txt-muted)]">
-                      {pnlByBot.map((b, i) => (
-                        <span key={b.name} className={i > 0 ? 'ml-1.5' : ''}>
-                          <span className="text-[var(--txt-secondary)]">{b.name}:</span>{' '}
-                          <span className={`mono font-medium ${b.val >= 0 ? 'text-[var(--profit)]' : 'text-[var(--loss)]'}`}>
-                            {b.val >= 0 ? '+' : ''}{b.val.toFixed(2)}
-                          </span>
-                        </span>
-                      ))}
-                    </span>
-                  )}
-                </span>
-                <span className="text-[var(--txt-muted)]">
-                  {t('dash.win_count')} <span className="mono text-[var(--profit)] font-medium">{tradesSummary.wins}</span>
-                </span>
-                <span className="text-[var(--txt-muted)]">
-                  {t('dash.loss_count')} <span className="mono text-[var(--loss)] font-medium">{tradesSummary.losses}</span>
-                </span>
-              </div>
-            )}
-            <div className="flex-1 overflow-auto">
-              <table className="data-table">
-                <thead>
-                  <tr>
-                    <th>{t('dash.time')}</th>
-                    <th>{t('dash.pair')}</th>
-                    <th>{t('dash.direction')}</th>
-                    <th className="text-right">{t('dash.entry')}</th>
-                    <th className="text-right">{t('dash.mark')}</th>
-                    <th className="text-right">{t('dash.size')}</th>
-                    <th className="text-right">TP1</th>
-                    <th className="text-right">TP2</th>
-                    <th className="text-right">SL</th>
-                    <th className="text-right">PnL</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {(filteredTrades.length > 0 ? filteredTrades : activeTrades).slice(0, 5).map((tr, i) => {
-                    const isOpen = tr.type === 'open'
-                    const pnlVal = parseFloat(tr.pnl || 0)
-                    const isLong = tr.side === 'buy'
-                    // Level status: SL moved to BE once breakeven hits; TP1/TP2 hit when partial closes
-                    const beHit = isOpen && !!tr.breakeven
-                    const tp1Hit = isOpen && (tr.stage === 'partial' || tr.stage === 'trailing' || tr.stage === 'tp1_done' || tr.stage === 'tp2_done' || !!tr.partial_done)
-                    const tp2Hit = isOpen && (tr.stage === 'trailing' || tr.stage === 'tp2_done')
-                    const stageInfo = isOpen
-                      ? (STAGE_MAP[tr.stage] || { label: tr.stage, color: 'text-[var(--txt-muted)]' })
-                      : (REASON_MAP[tr.reason] || { label: tr.reason || '-', color: 'text-[var(--txt-muted)]' })
-                    const botBadge = tr.bot === 'Momentum'
-                      ? { label: 'MOM', cls: 'bg-blue-500/20 text-blue-400 border border-blue-500/30' }
-                      : tr.bot === 'Impulse 1D'
-                        ? { label: 'IMP', cls: 'bg-green-500/20 text-green-400 border border-green-500/30' }
-                        : null
-                    const mark = parseFloat(tr.mark || 0)
-                    const upnl = parseFloat(tr.unrealized_pnl || 0)
-                    return (
-                      <tr key={`${tr.type}_${tr.inst_id || tr.symbol}_${i}`}
-                        style={isOpen ? {
-                          background: isLong
-                            ? 'linear-gradient(90deg, rgba(0,255,136,0.04) 0%, transparent 40%)'
-                            : 'linear-gradient(90deg, rgba(255,51,102,0.04) 0%, transparent 40%)',
-                          boxShadow: `inset 2px 0 0 ${isLong ? 'rgba(0,255,136,0.3)' : 'rgba(255,51,102,0.3)'}`,
-                        } : undefined}>
-                        <td className="text-2xs mono text-[var(--txt-muted)]">{fmtTime(tr.time)}</td>
-                        <td className="text-[var(--txt)] font-medium whitespace-nowrap">
-                          {tr.symbol || tr.inst_id?.replace('-USDT-SWAP', '') || '-'}
-                          {botBadge && (
-                            <span className={`ml-1 text-2xs font-bold px-1 py-0.5 rounded ${botBadge.cls}`}>{botBadge.label}</span>
-                          )}
-                        </td>
-                        <td>
-                          <span className={`text-2xs font-bold px-1.5 py-0.5 rounded ${isLong ? 'bg-[var(--profit-dim)] text-[var(--profit)]' : 'bg-[var(--loss-dim)] text-[var(--loss)]'}`}>
-                            {isLong ? 'L' : 'S'}
-                          </span>
-                        </td>
-                        <td className="text-right mono text-2xs">{tr.entry ? `$${Number(tr.entry).toLocaleString(undefined, {maximumFractionDigits: 2})}` : '—'}</td>
-                        <td className="text-right mono text-2xs">
-                          {mark > 0 ? (
-                            <span className="text-[var(--txt)]">
-                              ${mark.toLocaleString(undefined, {maximumFractionDigits: 2})}
-                            </span>
-                          ) : '—'}
-                        </td>
-                        <td className="text-right mono text-2xs">
-                          {isOpen ? (
-                            <span title={`изначально ${tr.size}`}>
-                              <span className="text-[var(--txt)]">{Number(tr.size_remaining || tr.size).toFixed(2)}</span>
-                              {tr.size && tr.size !== tr.size_remaining ? (
-                                <span className="text-[var(--txt-muted)]">/{Number(tr.size).toFixed(2)}</span>
-                              ) : null}
-                            </span>
-                          ) : '—'}
-                        </td>
-                        <td className="text-right mono text-2xs">
-                          {isOpen && tr.tp1 != null ? (
-                            <span className={`${tp1Hit ? 'text-[var(--profit)]' : 'text-[var(--txt-muted)]'}`}>
-                              ${Number(tr.tp1).toLocaleString(undefined, {maximumFractionDigits: 2})}{tp1Hit ? ' ✓' : ''}
-                            </span>
-                          ) : '—'}
-                        </td>
-                        <td className="text-right mono text-2xs">
-                          {isOpen && tr.tp2 != null ? (
-                            <span className={`${tp2Hit ? 'text-[var(--profit)]' : 'text-[var(--txt-muted)]'}`}>
-                              ${Number(tr.tp2).toLocaleString(undefined, {maximumFractionDigits: 2})}{tp2Hit ? ' ✓' : ''}
-                            </span>
-                          ) : '—'}
-                        </td>
-                        <td className="text-right mono text-2xs">
-                          {isOpen && tr.stop != null ? (
-                            <span className={`${beHit ? 'text-[var(--warn)]' : 'text-[var(--loss)]'}`}>
-                              ${Number(tr.stop).toLocaleString(undefined, {maximumFractionDigits: 2})}{beHit ? ' ✓' : ''}
-                            </span>
-                          ) : (tr.type === 'closed' && tr.exit) ? (
-                            <span className="text-[var(--txt-muted)]">${parseFloat(tr.exit).toLocaleString()}</span>
-                          ) : '—'}
-                        </td>
-                        <td className="text-right">
-                          {tr.pnl != null ? (
-                            <span className={`mono text-2xs font-bold ${pnlVal >= 0 ? 'text-[var(--profit)]' : 'text-[var(--loss)]'}`}>
-                              {pnlVal >= 0 ? '+' : ''}{pnlVal.toFixed(2)}
-                            </span>
-                          ) : isOpen && upnl !== 0 ? (
-                            <span className={`mono text-2xs font-bold ${upnl >= 0 ? 'text-[var(--profit)]' : 'text-[var(--loss)]'}`}>
-                              {upnl >= 0 ? '+' : ''}{upnl.toFixed(2)}
-                            </span>
-                          ) : (
-                            <span className={`text-2xs font-medium ${stageInfo.color}`}>{stageInfo.label}</span>
-                          )}
-                        </td>
-                      </tr>
-                    )
-                  })}
-                </tbody>
-              </table>
-              {activeTrades.length === 0 && <EmptyState icon={ScrollText} text={t('dash.no_trades')} />}
-            </div>
+          ) : paperPositions.map((p, i) => <PosRow key={`${p.instId}_${i}`} p={p} />)}
+
+          {/* OKX demo account: same "no real money" family, different ledger.
+              Hidden while empty - nothing trades there right now. */}
+          {demoPositions.length > 0 && (
+            <>
+              <SectionHead
+                label="OKX DEMO"
+                count={demoPositions.length}
+                right={(
+                  <button
+                    type="button"
+                    onClick={() => handleCloseAll('demo')}
+                    disabled={closingAll === 'demo'}
+                    className="text-[0.6rem] px-2 py-0.5 rounded bg-[var(--warn-dim)] text-[var(--warn)] hover:bg-[var(--warn)]/20 transition disabled:opacity-50"
+                  >
+                    {closingAll === 'demo' ? '…' : 'Закрыть все'}
+                  </button>
+                )}
+              />
+              {demoPositions.map((p, i) => (
+                <PosRow
+                  key={`${p.instId}_${p.posSide}_${i}`}
+                  p={p}
+                  onClose={handleClosePosition}
+                  closingId={closing}
+                  badge="DEMO"
+                />
+              ))}
+            </>
+          )}
+
+          <SectionHead
+            label={t('dash.trades')}
+            count={paperHistory.length}
+            right={paperBacktestCount > 0 ? (
+              <span
+                className="text-[0.6rem] text-[var(--txt-muted)]"
+                title="Эти сделки книга сделала при прогоне на истории до форвард-старта"
+              >
+                {paperBacktestCount} до форварда
+              </span>
+            ) : null}
+          />
+          {paperHistory.length === 0 ? (
+            <div className="px-4 py-3 text-2xs text-[var(--txt-muted)]">История пуста.</div>
+          ) : paperHistory.map((tr, i) => (
+            <TradeRow key={`${tr.exit_ts}_${tr.coin}_${i}`} tr={tr} locale={locale} preLive={isPreLive(tr)} />
+          ))}
+
+          <div className="mt-2 flex flex-wrap items-center gap-x-3 gap-y-1 px-4 py-2 border-t border-[var(--border)]/60 text-2xs text-[var(--txt-muted)]">
+            <span>Данные: <span className="mono text-[var(--txt)]">{trendSource}</span></span>
+            {trendSince && <span>Форвард с <span className="mono text-[var(--txt)]">{trendSince}</span></span>}
+            <Link to="/bots" className="ml-auto text-[var(--info)] hover:underline">Открыть бота →</Link>
           </div>
+          {trendStatus?.last_error && (
+            <div className="px-4 pb-2 text-[0.6rem] text-[var(--warn)] break-words">Ошибка: {trendStatus.last_error}</div>
+          )}
         </div>
 
-                {/* ═══ RIGHT — Filters + Bots ═══ */}
-        <div className="flex flex-col gap-3 min-h-0 right-panel overflow-y-auto">
-
-          {/* Filter Chips */}
-          <div className="panel flex-shrink-0">
-            <div className="panel-header">
-              <Filter size={13} className="text-[var(--info)]" />
-              {t('dash.filters')}
-            </div>
-            <div className="p-3 space-y-2">
-              <div className="text-2xs text-[var(--txt-muted)] mb-1">{t('dash.instrument')}</div>
-              <div className="flex flex-wrap gap-1">
-                {PAIRS.map(p => (
-                  <Chip key={p} active={filterPair === p} onClick={() => setFilterPair(p)}>{p === 'Все' ? t('dash.all') : p}</Chip>
-                ))}
-              </div>
-              <div className="text-2xs text-[var(--txt-muted)] mb-1 mt-3">{t('dash.exit_reason')}</div>
-              <div className="flex flex-wrap gap-1">
-                {[{ k: 'all', l: t('dash.all') }, { k: 'tp', l: 'TP' }, { k: 'sl', l: 'SL' }, { k: 'trail', l: 'Trail' }, { k: 'breakeven', l: 'BE' }, { k: 'manual', l: 'Manual' }].map(r => (
-                  <Chip key={r.k} active={filterReason === r.k} onClick={() => setFilterReason(r.k)}>{r.l}</Chip>
-                ))}
-              </div>
-            </div>
-          </div>
-
-          {/* ─── Momentum Bot ─── */}
-          <div className="panel flex-shrink-0">
-            <div className="panel-header">
-              <Bot size={13} className="text-[var(--info)]" />
-              <span className="flex-1">{t('dash.momentum_bot')}</span>
-              {momentumStatus?.version && (
-                <span className="text-[0.62rem] font-semibold mono text-[var(--info)] uppercase tracking-wide mr-1">
-                  {momentumStatus.version}
-                </span>
-              )}
-              {momentumStatus?.running && <StatusBadge mode="live" label={t('dash.running')} />}
-              {!momentumStatus?.running && momentumStatus && <StatusBadge mode="stopped" label={t('dash.stopped')} />}
-            </div>
-            <div className="p-3 space-y-2">
-              {momentumStatus?.running ? (
-                <>
-                  <div className="grid grid-cols-4 gap-1.5">
-                    <div className="p-1.5 rounded-md bg-[var(--bg)]">
-                      <div className="text-2xs text-[var(--txt-muted)]">{t('dash.budget')}</div>
-                      <div className="mono text-xs font-semibold text-[var(--txt)] mt-0.5">${(momentumStatus.config?.capital || 10000).toLocaleString()}</div>
-                    </div>
-                    <div className="p-1.5 rounded-md bg-[var(--bg)]">
-                      <div className="text-2xs text-[var(--txt-muted)]">PnL</div>
-                      <div className={`mono text-xs font-bold mt-0.5 ${momentumStatus.total_pnl >= 0 ? 'text-[var(--profit)]' : 'text-[var(--loss)]'}`}>
-                        ${momentumStatus.total_pnl >= 0 ? '+' : ''}{(momentumStatus.total_pnl || 0).toFixed(2)}
-                      </div>
-                    </div>
-                    <div className="p-1.5 rounded-md bg-[var(--bg)]">
-                      <div className="text-2xs text-[var(--txt-muted)]">{t('dash.positions')}</div>
-                      <div className="mono text-xs font-semibold text-[var(--txt)] mt-0.5">{momentumStatus.open_positions?.length || 0}/{momentumStatus.config?.max_positions || 2}</div>
-                    </div>
-                    <div className="p-1.5 rounded-md bg-[var(--bg)]">
-                      <div className="text-2xs text-[var(--txt-muted)]">{t('dash.leverage')}</div>
-                      <div className="mono text-xs font-semibold text-[var(--info)] mt-0.5">×{momentumStatus.config?.max_leverage || 1}</div>
-                    </div>
-                  </div>
-                  {momentumStatus.open_positions?.length > 0 && (
-                    <div className="space-y-1">
-                      {momentumStatus.open_positions.map((p, i) => {
-                        const isLong = p.side !== 'short'
-                        return (
-                          <div key={i} className="flex items-center justify-between text-2xs p-1.5 rounded bg-[var(--bg)]">
-                            <div className="flex items-center gap-1.5">
-                              <span className={`px-1 py-0.5 rounded font-bold ${isLong ? 'bg-[var(--profit-dim)] text-[var(--profit)]' : 'bg-[var(--loss-dim)] text-[var(--loss)]'}`}>{isLong ? 'L' : 'S'}</span>
-                              <span className="text-[var(--txt)] font-medium">{p.symbol}</span>
-                            </div>
-                            <span className={`mono font-semibold ${p.unrealized_pnl >= 0 ? 'text-[var(--profit)]' : 'text-[var(--loss)]'}`}>
-                              {p.unrealized_pnl >= 0 ? '+' : ''}{p.unrealized_pnl?.toFixed(2)}
-                            </span>
-                          </div>
-                        )
-                      })}
-                    </div>
-                  )}
-                  {!isGuest && (
-                    <button className="btn btn-danger btn-sm w-full" onClick={async () => { try { await api.momentumStop(); loadData() } catch (e) { alert(e.message) } }}>
-                      <Square size={12} /> {t('dash.stop_bot')}
-                    </button>
-                  )}
-                </>
-              ) : (
-                <div className="text-center py-4">
-                  <p className="text-xs text-[var(--txt-muted)] mb-2">{t('dash.bot_not_running')}</p>
-                  {!isGuest && (
-                    <button className="btn btn-primary btn-sm" onClick={async () => { try { await api.momentumStart({}); loadData() } catch (e) { alert(e.message) } }}>
-                      <Play size={12} /> {t('dash.start')}
-                    </button>
-                  )}
-                </div>
-              )}
-            </div>
-          </div>
-
-          {/* ─── Impulse 1D Bot ─── */}
-          <div className="panel flex-shrink-0">
-            <div className="panel-header">
-              <Zap size={13} className="text-[var(--profit)]" />
-              <span className="flex-1">{t('dash.impulse_bot')}</span>
-              {impulseStatus?.version && (
-                <span className="text-[0.62rem] font-semibold mono text-[var(--profit)] uppercase tracking-wide mr-1">
-                  {impulseStatus.version}
-                </span>
-              )}
-              {impulseStatus?.running && <StatusBadge mode="live" label={t('dash.running')} />}
-              {!impulseStatus?.running && impulseStatus && <StatusBadge mode="stopped" label={t('dash.stopped')} />}
-            </div>
-            <div className="p-3 space-y-2">
-              <div className="grid grid-cols-4 gap-1.5">
-                <div className="p-1.5 rounded-md bg-[var(--bg)]">
-                  <div className="text-2xs text-[var(--txt-muted)]">{t('dash.budget')}</div>
-                  <div className="mono text-xs font-semibold text-[var(--txt)] mt-0.5">${(impulseStatus?.config?.capital || 10000).toLocaleString?.()}</div>
-                </div>
-                <div className="p-1.5 rounded-md bg-[var(--bg)]">
-                  <div className="text-2xs text-[var(--txt-muted)]">PnL</div>
-                  <div className={`mono text-xs font-bold mt-0.5 ${impulseStatus?.total_pnl >= 0 ? 'text-[var(--profit)]' : 'text-[var(--loss)]'}`}>
-                    ${impulseStatus?.total_pnl >= 0 ? '+' : ''}{(impulseStatus?.total_pnl || 0).toFixed(2)}
-                  </div>
-                </div>
-                <div className="p-1.5 rounded-md bg-[var(--bg)]">
-                  <div className="text-2xs text-[var(--txt-muted)]">{t('dash.positions')}</div>
-                  <div className="mono text-xs font-semibold text-[var(--txt)] mt-0.5">{impulseStatus?.open_positions?.length || 0}/{impulseStatus?.config?.top_k || 4}</div>
-                </div>
-                <div className="p-1.5 rounded-md bg-[var(--bg)]">
-                  <div className="text-2xs text-[var(--txt-muted)]">{t('dash.leverage')}</div>
-                  <div className="mono text-xs font-semibold text-[var(--info)] mt-0.5">×{impulseStatus?.config?.max_leverage || 1}</div>
-                </div>
-              </div>
-              {impulseStatus?.open_positions?.length > 0 && (
-                <div className="space-y-1">
-                  {impulseStatus.open_positions.map((p, i) => {
-                    const isLong = p.side !== 'short'
-                    return (
-                      <div key={i} className="flex items-center justify-between text-2xs p-1.5 rounded bg-[var(--bg)]">
-                        <div className="flex items-center gap-1.5">
-                          <span className={`px-1 py-0.5 rounded font-bold ${isLong ? 'bg-[var(--profit-dim)] text-[var(--profit)]' : 'bg-[var(--loss-dim)] text-[var(--loss)]'}`}>{isLong ? 'L' : 'S'}</span>
-                          <span className="text-[var(--txt)] font-medium">{p.symbol}</span>
-                        </div>
-                        <span className={`mono font-semibold ${p.unrealized_pnl >= 0 ? 'text-[var(--profit)]' : 'text-[var(--loss)]'}`}>
-                          {p.unrealized_pnl >= 0 ? '+' : ''}{p.unrealized_pnl?.toFixed(2)}
-                        </span>
-                      </div>
-                    )
-                  })}
-                </div>
-              )}
-              {!isGuest && (
-                <button className="btn btn-danger btn-sm w-full" onClick={async () => { try { await api.impulseStop(); loadData() } catch (e) { alert(e.message) } }}>
-                  <Square size={12} /> {t('dash.stop_bot')}
-                </button>
-              )}
-            </div>
-          </div>
-
-          {/* ─── Validation Bot ─── */}
-          <div className="panel flex-shrink-0">
-            <div className="panel-header">
-              <FlaskConical size={13} className="text-[var(--warn)]" />
-              <span className="flex-1">{t('dash.validation_bot')}</span>
-              {validationStatus?.version && (
-                <span className="text-[0.62rem] font-semibold mono text-[var(--warn)] uppercase tracking-wide mr-1">
-                  {validationStatus.version}
-                </span>
-              )}
-              {validationStatus?.running && <StatusBadge mode="live" label={t('dash.running')} />}
-              {!validationStatus?.running && validationStatus && <StatusBadge mode="stopped" label={t('dash.stopped')} />}
-            </div>
-            <div className="p-3 space-y-2">
-              <div className="grid grid-cols-4 gap-1.5">
-                <div className="p-1.5 rounded-md bg-[var(--bg)]">
-                  <div className="text-2xs text-[var(--txt-muted)]">{t('dash.budget')}</div>
-                  <div className="mono text-xs font-semibold text-[var(--txt)] mt-0.5">${(validationStatus?.config?.capital || 300).toLocaleString?.()}</div>
-                </div>
-                <div className="p-1.5 rounded-md bg-[var(--bg)]">
-                  <div className="text-2xs text-[var(--txt-muted)]">PnL</div>
-                  <div className={`mono text-xs font-bold mt-0.5 ${validationStatus?.total_pnl >= 0 ? 'text-[var(--profit)]' : 'text-[var(--loss)]'}`}>
-                    ${validationStatus?.total_pnl >= 0 ? '+' : ''}{(validationStatus?.total_pnl || 0).toFixed(2)}
-                  </div>
-                </div>
-                <div className="p-1.5 rounded-md bg-[var(--bg)]">
-                  <div className="text-2xs text-[var(--txt-muted)]">{t('dash.positions')}</div>
-                  <div className="mono text-xs font-semibold text-[var(--txt)] mt-0.5">{validationStatus?.open_positions?.length || 0}/{validationStatus?.config?.top_k || 4}</div>
-                </div>
-                <div className="p-1.5 rounded-md bg-[var(--bg)]">
-                  <div className="text-2xs text-[var(--txt-muted)]">{t('dash.leverage')}</div>
-                  <div className="mono text-xs font-semibold text-[var(--info)] mt-0.5">×{validationStatus?.config?.max_leverage || 1}</div>
-                </div>
-              </div>
-              {validationStatus?.open_positions?.length > 0 && (
-                <div className="space-y-1">
-                  {validationStatus.open_positions.map((p, i) => {
-                    const isLong = p.side !== 'short'
-                    return (
-                      <div key={i} className="flex items-center justify-between text-2xs p-1.5 rounded bg-[var(--bg)]">
-                        <div className="flex items-center gap-1.5">
-                          <span className={`px-1 py-0.5 rounded font-bold ${isLong ? 'bg-[var(--profit-dim)] text-[var(--profit)]' : 'bg-[var(--loss-dim)] text-[var(--loss)]'}`}>{isLong ? 'L' : 'S'}</span>
-                          <span className="text-[var(--txt)] font-medium">{p.symbol}</span>
-                        </div>
-                        <span className={`mono font-semibold ${p.unrealized_pnl >= 0 ? 'text-[var(--profit)]' : 'text-[var(--loss)]'}`}>
-                          {p.unrealized_pnl >= 0 ? '+' : ''}{p.unrealized_pnl?.toFixed(2)}
-                        </span>
-                      </div>
-                    )
-                  })}
-                </div>
-              )}
-              {!isGuest && (
-                <>
-                  {validationStatus?.running ? (
-                    <button className="btn btn-danger btn-sm w-full" onClick={async () => { try { await api.validationStop(); loadData() } catch (e) { alert(e.message) } }}>
-                      <Square size={12} /> {t('dash.stop_bot')}
-                    </button>
-                  ) : (
-                    <button className="btn btn-primary btn-sm w-full" onClick={async () => { try { await api.validationStart({}); loadData() } catch (e) { alert(e.message) } }}>
-                      <Play size={12} /> {t('dash.start')}
-                    </button>
-                  )}
-                </>
-              )}
-            </div>
-          </div>
-
-          {/* ─── Market Data ─── */}
-          <div className="panel flex-shrink-0">
-            <div className="panel-header">
-              <BarChart3 size={13} className="text-[var(--info)]" />
-              BTC-USDT
-              {ticker && (
-                <span className={`ml-auto inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-2xs font-bold ${
-                  parseFloat(btcChange) >= 0
-                    ? 'bg-[var(--profit-dim)] text-[var(--profit)]'
-                    : 'bg-[var(--loss-dim)] text-[var(--loss)]'
-                }`}>
-                  {parseFloat(btcChange) >= 0 ? '▲' : '▼'} {parseFloat(btcChange) >= 0 ? '+' : '-'}{Math.abs(parseFloat(btcChange)).toFixed(2)}%
-                </span>
-              )}
-            </div>
-            <div className="p-3">
-              {ticker && (
-                <div className="flex items-center justify-between mb-2.5 pb-2 border-b border-[var(--border)]">
-                  <span className="text-2xs text-[var(--txt-muted)] uppercase tracking-wide">{t('dash.trend')}</span>
-                  <Sparkline data={btcSparkData} />
-                </div>
-              )}
-              <div className="grid grid-cols-2 gap-x-4 gap-y-1.5 text-2xs">
-                {ticker ? [
-                  { l: t('dash.last'), v: `$${parseFloat(ticker.last).toLocaleString()}`, c: 'text-[var(--txt)]' },
-                  { l: t('dash.bid'), v: `$${parseFloat(ticker.bid).toLocaleString()}`, c: 'text-[var(--profit)]' },
-                  { l: t('dash.ask'), v: `$${parseFloat(ticker.ask).toLocaleString()}`, c: 'text-[var(--loss)]' },
-                  { l: t('dash.high_24h'), v: `$${parseFloat(ticker.high24h).toLocaleString()}`, c: 'text-[var(--profit)]' },
-                  { l: t('dash.low_24h'), v: `$${parseFloat(ticker.low24h).toLocaleString()}`, c: 'text-[var(--loss)]' },
-                ].map(item => (
-                  <div key={item.l} className="flex justify-between">
-                    <span className="text-[var(--txt-muted)]">{item.l}</span>
-                    <span className={`mono font-medium ${item.c}`}>{item.v}</span>
-                  </div>
-                )) : (
-                  <span className="text-[var(--txt-muted)] col-span-2 text-center py-2">{t('dash.no_data')}</span>
+        {/* LIVE Mirror · OKX */}
+        <div className="panel flex flex-col !border-[var(--profit)]/30">
+          <div className="flex items-start gap-3 px-4 py-3">
+            <Wifi size={16} className="text-[var(--profit)] mt-0.5 flex-shrink-0" />
+            <div className="min-w-0 flex-1">
+              <div className="flex items-center gap-2 flex-wrap">
+                <span className="font-bold text-sm text-[var(--txt)]">LIVE Mirror</span>
+                <span className="badge badge-live">OKX</span>
+                {liveConnected ? (
+                  <span className={`inline-flex items-center gap-1 text-2xs ${mirrorArmed ? 'text-[var(--profit)]' : 'text-[var(--txt-muted)]'}`}>
+                    <span className={`w-1.5 h-1.5 rounded-full ${mirrorArmed ? 'bg-[var(--profit)]' : 'bg-[var(--txt-muted)]'}`} />
+                    {mirrorArmed ? 'ARMED' : 'SAFE'}
+                  </span>
+                ) : (
+                  <span className="text-2xs text-[var(--txt-muted)]">не подключён</span>
+                )}
+                {liveConnected && !mirrorClientReady && (
+                  <span className="text-2xs text-[var(--warn)]">клиент не готов</span>
                 )}
               </div>
+              <div className="mt-1 flex flex-wrap gap-x-3 gap-y-0.5 text-2xs text-[var(--txt-muted)] mono">
+                <span>сделок <span className="text-[var(--txt)]">{liveStatus?.lifetime_trades ?? 0}</span></span>
+                <span>WR <span className="text-[var(--txt)]">{liveStatus?.win_rate != null ? `${liveStatus.win_rate}%` : '—'}</span></span>
+                <span>сессия <span className={liveToday >= 0 ? 'text-[var(--profit)]' : 'text-[var(--loss)]'}>{liveToday >= 0 ? '+' : '−'}{Math.abs(liveToday).toFixed(2)}</span></span>
+                <span>uPnL <span className={liveUnreal >= 0 ? 'text-[var(--profit)]' : 'text-[var(--loss)]'}>{liveUnreal >= 0 ? '+' : '−'}{Math.abs(liveUnreal).toFixed(2)}</span></span>
+              </div>
+            </div>
+            <div className="text-right flex-shrink-0">
+              <div className="mono text-xl font-bold leading-tight text-[var(--txt)]">
+                {liveConnected ? `$${Number(liveEquity).toLocaleString(undefined, { maximumFractionDigits: 0 })}` : '—'}
+              </div>
+              <div className={`mono text-2xs ${liveTotal >= 0 ? 'text-[var(--profit)]' : 'text-[var(--loss)]'}`}>
+                {liveConnected ? `${liveTotal >= 0 ? '+' : '−'}$${Math.abs(liveTotal).toFixed(2)}` : '—'}
+              </div>
             </div>
           </div>
+
+          <SectionHead label={t('dash.open_positions')} count={mirrorPositions.length} />
+          {mirrorPositions.length === 0 ? (
+            <div className="px-4 py-3 text-2xs text-[var(--txt-muted)] space-y-1">
+              <div>Зеркало не держит позиций. Оно повторяет входы книги после их появления.</div>
+              {!loading && idleNote}
+            </div>
+          ) : mirrorPositions.map((p, i) => <PosRow key={`${p.instId}_${i}`} p={p} />)}
+
+          <SectionHead label={t('dash.trades')} count={mirrorHistory.length} />
+          {mirrorHistory.length === 0 ? (
+            <div className="px-4 py-3 text-2xs text-[var(--txt-muted)]">Зеркало ещё не закрывало сделок.</div>
+          ) : mirrorHistory.map((tr, i) => (
+            <TradeRow key={`${tr.ts}_${tr.coin}_${i}`} tr={tr} kind="live" locale={locale} />
+          ))}
+
+          <div className="mt-2 flex flex-wrap items-center gap-x-3 gap-y-1 px-4 py-2 border-t border-[var(--border)]/60 text-2xs text-[var(--txt-muted)]">
+            <span>лимит <span className="mono text-[var(--txt)]">${mirrorMaxOrder.toFixed(0)}/ордер</span></span>
+            <span>всего <span className="mono text-[var(--txt)]">${mirrorMaxTotal.toFixed(0)}</span></span>
+            <span>день <span className="mono text-[var(--txt)]">{mirrorOrdersToday}/{mirrorDailyCap || '—'}</span></span>
+            {Number(mirror.open_notional) > 0 && (
+              <span>занято <span className="mono text-[var(--txt)]">${Number(mirror.open_notional).toFixed(0)}</span></span>
+            )}
+            <Link to="/bots" className="ml-auto text-[var(--info)] hover:underline">Открыть бота →</Link>
+          </div>
+          {(mirror.live_error || mirror.last_error) && (
+            <div className="px-4 pb-2 text-[0.6rem] text-[var(--warn)] break-words">
+              Ошибка: {mirror.live_error || mirror.last_error}
+            </div>
+          )}
         </div>
       </div>
+
     </div>
   )
 }
