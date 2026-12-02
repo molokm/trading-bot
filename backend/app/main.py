@@ -5472,6 +5472,10 @@ async def health(request: Request):
                 'mirror_opens': int(getattr(_tr.mirror, 'opens', 0) or 0),
                 'mirror_skips': int(getattr(_tr.mirror, 'skips', 0) or 0),
                 'mirror_positions': len(getattr(_tr.mirror, 'positions', {}) or {}),
+                # Telegram trade alerts are opt-in and owner-only; this is a
+                # boolean + counter, never a token or chat id.
+                'notify': bool(getattr(_tr.cfg, 'notify_enabled', False)),
+                'notify_sent': int(getattr(_tr, 'notify_sent', 0) or 0),
             }
     except Exception:
         _trend_on = False
