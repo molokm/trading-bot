@@ -182,6 +182,15 @@ class TrendPortfolioConfig:
     mirror_daily_order_cap: int = 20
     mirror_max_total_notional: float = 0.0
 
+    # ── trade notifications (Telegram) ───────────────────────────────────
+    # New feature, default OFF.  When enabled, the book sends PAPER opens and
+    # closes and the LIVE mirror's actual fills to the *owner chat only*
+    # (TELEGRAM_CHAT_ID).  Never the public channel: the live mirror is real
+    # money and its orders must not leak as public signals.
+    notify_enabled: bool = False       # TREND_NOTIFY_ENABLE (master switch)
+    notify_paper: bool = True          # TREND_NOTIFY_PAPER
+    notify_live: bool = True           # TREND_NOTIFY_LIVE
+
     # ── costs (conservative vs OKX retail) ───────────────────────────────
     fee_pct: float = 0.0008            # per side; OKX perp maker is 0.0002
     slippage_pct: float = 0.0002       # per side
@@ -295,6 +304,9 @@ class TrendPortfolioConfig:
             ),
             mirror_daily_order_cap=_env_int("TREND_MIRROR_DAILY_CAP", 20),
             mirror_max_total_notional=_env_float("TREND_MIRROR_MAX_TOTAL", 0.0),
+            notify_enabled=_env_bool("TREND_NOTIFY_ENABLE", False),
+            notify_paper=_env_bool("TREND_NOTIFY_PAPER", True),
+            notify_live=_env_bool("TREND_NOTIFY_LIVE", True),
             regime_symbol=(os.getenv("TREND_PORTFOLIO_REGIME", "") or "").strip().upper(),
             regime_ma=_env_int("TREND_PORTFOLIO_REGIME_MA", 200),
             poll_interval_sec=_env_int("TREND_PORTFOLIO_POLL", 3600),

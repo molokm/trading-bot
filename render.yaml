@@ -96,6 +96,16 @@ services:
         value: "10"
       - key: TREND_MIRROR_COINS
         value: "BTC,ETH,SOL,BNB,XRP,DOGE,NEAR,INJ,SUI,PEPE"
+      # Trade alerts on Telegram.  OFF by default in code; enabled here on the
+      # owner's explicit request.  PAPER opens/closes and LIVE mirror fills go
+      # to TELEGRAM_CHAT_ID ONLY — never the public channel, because the LIVE
+      # orders are real money.  Set TREND_NOTIFY_ENABLE=0 to silence.
+      - key: TREND_NOTIFY_ENABLE
+        value: "1"
+      - key: TREND_NOTIFY_PAPER
+        value: "1"
+      - key: TREND_NOTIFY_LIVE
+        value: "1"
       # Venue for the daily bars.  Measured from Render on 2026-11-22:
       # api.binance.com answers 451 and OKX rate-limits the shared IP after
       # ~26 of 45 coins, so the runner reads the public Binance mirror

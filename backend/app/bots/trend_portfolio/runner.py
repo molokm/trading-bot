@@ -16,6 +16,7 @@ import asyncio
 import json
 import logging
 import time
+from datetime import datetime, timezone
 from typing import Dict, List, Optional
 
 import httpx
@@ -52,6 +53,132 @@ STALE_AFTER_MS = 3 * 86_400_000
 # the full-universe UTC venue and skips delisted coins.  Bump on any change
 # that makes old books incomparable.
 _STATE_SCHEMA = 3
+
+
+# ── Telegram message formatting (owner-only trade alerts) ────────────────
+# Kept local so the paper runner has no hard dependency on the notifier
+# module; it only calls the small ``fire()`` surface when one is attached.
+_ESCAPE = {ord("<"): "&lt;", ord(">"): "&gt;", ord("&"): "&amp;"}
+
+_REASON_RU = {
+    "signal": "сигнал выхода",
+    "stop": "стоп по трейлингу",
+    "book_flat": "книга без позиции",
+    "exchange_stop": "стоп на бирже",
+}
+
+
+def _esc(value) -> str:
+    return str(value).translate(_ESCAPE)
+
+
+def _fmt_px(value) -> str:
+    try:
+        px = float(value)
+    except (TypeError, ValueError):
+        return "—"
+    if px <= 0:
+        return "—"
+    if px >= 1000:
+        return f"{px:,.2f}"
+    if px >= 1:
+        return f"{px:.4f}"
+    return f"{px:.6f}".rstrip("0").rstrip(".")
+
+
+def _fmt_ts(ts_ms) -> str:
+    try:
+        dt = datetime.fromtimestamp(int(ts_ms) / 1000, tz=timezone.utc)
+        return dt.strftime("%d.%m %H:%M UTC")
+    except (TypeError, ValueError, OSError):
+        return ""
+
+
+def _paper_open_msg(ev: dict) -> str:
+    side = "LONG" if int(ev.get("side") or 1) > 0 else "SHORT"
+    return (
+        "🟢 <b>PAPER · ОТКРЫТИЕ</b>\n"
+        "━━━━━━━━━━━━━━━\n"
+        "Книга: <b>Daily Trend</b>\n"
+        f"Инструмент: <b>{_esc(ev.get('coin'))}-USDT</b>\n"
+        f"Направление: <b>{side}</b>\n"
+        f"Вход: {_esc(_fmt_px(ev.get('price')))}\n"
+        f"Стоп: {_esc(_fmt_px(ev.get('stop')))}\n"
+        f"Размер: ${float(ev.get('notional') or 0):,.2f}\n"
+        f"{_fmt_ts(ev.get('ts'))}"
+    )
+
+
+def _paper_close_msg(ev: dict) -> str:
+    pnl = float(ev.get("pnl") or 0)
+    icon = "✅" if pnl >= 0 else "❌"
+    sign = "+" if pnl >= 0 else ""
+    r = ev.get("r_multiple")
+    r_line = f" · R {float(r):+.2f}" if isinstance(r, (int, float)) else ""
+    reason = str(ev.get("reason") or "")
+    return (
+        f"{icon} <b>PAPER · ЗАКРЫТИЕ</b>\n"
+        "━━━━━━━━━━━━━━━\n"
+        "Книга: <b>Daily Trend</b>\n"
+        f"Инструмент: <b>{_esc(ev.get('coin'))}-USDT</b>\n"
+        f"Выход: {_esc(_fmt_px(ev.get('price')))}\n"
+        f"PnL: <b>{sign}{pnl:,.2f} USDT</b>{r_line}\n"
+        f"Причина: {_esc(_REASON_RU.get(reason, reason))}\n"
+        f"{_fmt_ts(ev.get('ts'))}"
+    )
+
+
+def _live_open_msg(order: dict, pos: Optional[dict] = None) -> str:
+    pos = pos or {}
+    entry = float(pos.get("entry") or order.get("price") or 0)
+    sz = float(pos.get("sz") or order.get("sz") or 0)
+    notional = float(pos.get("notional") or order.get("notional") or 0)
+    return (
+        "🟢 <b>LIVE · ОТКРЫТА ПОЗИЦИЯ</b>\n"
+        "━━━━━━━━━━━━━━━\n"
+        "Книга: <b>Daily Trend (OKX)</b>\n"
+        f"Инструмент: <b>{_esc(order.get('inst_id') or order.get('coin'))}</b>\n"
+        f"Вход: {_esc(_fmt_px(entry))}\n"
+        f"Стоп: {_esc(_fmt_px(order.get('stop')))}\n"
+        f"Размер: ${notional:,.2f}"
+        + (f" ({sz:g} контр.)" if sz else "")
+        + f"\n{_fmt_ts(order.get('ts'))}"
+    )
+
+
+def _live_close_msg(order: dict, pos: Optional[dict] = None) -> str:
+    pos = pos or {}
+    entry = float(order.get("entry") or pos.get("entry") or 0)
+    exit_px = float(order.get("price") or 0)
+    notional = float(order.get("notional") or pos.get("notional") or 0)
+    if order.get("pnl_net") is not None:
+        pnl = float(order.get("pnl_net") or 0)
+        pnl_note = " (оценка)"
+    elif entry > 0 and exit_px > 0:
+        pnl = (exit_px / entry - 1) * notional
+        pnl_note = " (оценка)"
+    else:
+        pnl = 0.0
+        pnl_note = ""
+    icon = "✅" if pnl >= 0 else "❌"
+    sign = "+" if pnl >= 0 else ""
+    reason = str(order.get("reason") or "")
+    pnl_pct = order.get("pnl_pct")
+    pct_line = f" ({float(pnl_pct):+.2f}%)" if isinstance(pnl_pct, (int, float)) else ""
+    pnl_line = (
+        f"PnL{pnl_note}: <b>{sign}{pnl:,.2f} USDT</b>{pct_line}\n"
+        if exit_px > 0 or order.get("pnl_net") is not None else ""
+    )
+    return (
+        f"{icon} <b>LIVE · ЗАКРЫТА ПОЗИЦИЯ</b>\n"
+        "━━━━━━━━━━━━━━━\n"
+        "Книга: <b>Daily Trend (OKX)</b>\n"
+        f"Инструмент: <b>{_esc(order.get('inst_id') or order.get('coin'))}</b>\n"
+        f"Вход: {_esc(_fmt_px(entry))} → Выход: {_esc(_fmt_px(exit_px))}\n"
+        f"{pnl_line}"
+        f"Причина: {_esc(_REASON_RU.get(reason, reason))}\n"
+        f"{_fmt_ts(order.get('ts'))}"
+    )
 
 
 def _drop_forming_bar(bars: List[Bar]) -> List[Bar]:
@@ -204,8 +331,19 @@ class TrendPaperRunner:
         self.data_note: str = ""
         self.last_failed: int = 0
         self.stale_coins: int = 0
+        # Trade notifications (opt-in, default OFF).  The notifier is attached
+        # by main.py; without one the runner is silent.
+        self.notifier = None
+        self.notify_sent: int = 0
+        self.notify_last_error: str = ""
+        self.notify_last_ts: int = 0
         self._task: Optional[asyncio.Task] = None
         self._running = False
+        if isinstance(self.mirror, LiveMirror):
+            # Close events detected inside maintain() (book flat / exchange
+            # stop) never surface in the cycle's event list, so the mirror
+            # reports them through this callback.
+            self.mirror.on_exec = self._notify_mirror_exec
 
     # ── durable state ────────────────────────────────────────────────────
     async def _restore_from_db(self) -> None:
@@ -413,6 +551,7 @@ class TrendPaperRunner:
         # historical alt entry against *today's* regime state (see
         # engine.feed_chronological).
         _ev_before = len(self.book.events)
+        _live_before = self.live_since
         fresh = feed_chronological(self.book, series)
         _new_events = self.book.events[_ev_before:]
         self.bars_consumed += fresh
@@ -425,6 +564,9 @@ class TrendPaperRunner:
             self.last_mirror_orders = []
             self.mirror.last_error = f"{type(exc).__name__}: {exc}"
             log.warning("trend mirror cycle failed: %s", self.mirror.last_error)
+        # Opt-in Telegram alerts for the fresh events of this cycle (and the
+        # LIVE fills the mirror just executed).  Silent when disabled.
+        await self._notify_cycle(_new_events, _live_before, self.last_mirror_orders)
         # Start the forward baseline after the very first replay, so replayed
         # PnL is excluded from ``forward_return_pct``.
         if not self.live_since:
@@ -509,6 +651,12 @@ class TrendPaperRunner:
             "last_event_ts": int(last_event.get("ts") or 0),
             "last_event_kind": str(last_event.get("kind") or ""),
             "last_event_coin": str(last_event.get("coin") or ""),
+            "notify_enabled": bool(self.cfg.notify_enabled),
+            "notify_paper": bool(self.cfg.notify_paper),
+            "notify_live": bool(self.cfg.notify_live),
+            "notify_sent": self.notify_sent,
+            "notify_last_ts": self.notify_last_ts,
+            "notify_last_error": self.notify_last_error,
             "universe_size": len(self.cfg.universe),
             "mirror": mirror_st,
             **st,
@@ -516,6 +664,72 @@ class TrendPaperRunner:
 
     def positions(self) -> List[dict]:
         return self.book.positions()
+
+    # ── trade notifications ──────────────────────────────────────────────
+    def set_notifier(self, notifier) -> None:
+        """Attach a TelegramNotifier-like object (``fire`` + ``configured``).
+
+        The runner only calls ``fire(text, account_mode="live")``, which is
+        fire-and-forget and sends to the owner chat *only*.  Nothing here can
+        raise into the trading cycle.
+        """
+        self.notifier = notifier
+
+    def _fire(self, text: str) -> None:
+        notifier = self.notifier
+        if notifier is None:
+            return
+        try:
+            # account_mode="live" is the notifier's owner-only route: never
+            # the public channel, never another user's chat.
+            notifier.fire(text, account_mode="live")
+            self.notify_sent += 1
+            self.notify_last_ts = int(time.time() * 1000)
+        except Exception as exc:  # never break a paper cycle
+            self.notify_last_error = f"{type(exc).__name__}: {exc}"
+
+    async def _notify_mirror_exec(self, kind: str, order: dict, pos: dict) -> None:
+        """Callback for LIVE closes discovered by mirror.maintain()."""
+        if not (self.cfg.notify_enabled and self.cfg.notify_live):
+            return
+        try:
+            if kind == "close":
+                self._fire(_live_close_msg(order, pos))
+        except Exception as exc:
+            self.notify_last_error = f"{type(exc).__name__}: {exc}"
+
+    async def _notify_cycle(self, events: List[dict], live_before: int,
+                            mirror_orders: List[dict]) -> None:
+        """Send one message per fresh PAPER event and LIVE fill.
+
+        ``live_before`` is the forward baseline captured *before* the feed.  A
+        zero value means this is the initial historical replay: never spam the
+        owner with years of backtest events.
+        """
+        if not (self.cfg.notify_enabled and self.notifier is not None):
+            return
+        if not live_before:
+            return
+        try:
+            if self.cfg.notify_paper:
+                for ev in events:
+                    if int(ev.get("ts") or 0) < int(live_before):
+                        continue
+                    kind = str(ev.get("kind") or "")
+                    if kind == "open":
+                        self._fire(_paper_open_msg(ev))
+                    elif kind == "close":
+                        self._fire(_paper_close_msg(ev))
+            if self.cfg.notify_live and isinstance(self.mirror, LiveMirror):
+                for order in mirror_orders:
+                    kind = str(order.get("kind") or "")
+                    if kind == "open":
+                        pos = self.mirror.positions.get(str(order.get("coin") or ""))
+                        self._fire(_live_open_msg(order, pos))
+                    elif kind == "close":
+                        self._fire(_live_close_msg(order))
+        except Exception as exc:
+            self.notify_last_error = f"{type(exc).__name__}: {exc}"
 
     def set_client_provider(self, provider) -> None:
         """Attach the async LIVE-client provider (only used in live mode)."""

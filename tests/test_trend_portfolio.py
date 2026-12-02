@@ -710,6 +710,101 @@ def test_runner_status_exposes_the_regime_state_and_last_event(monkeypatch):
     assert status["last_trade_ts"] > 0
 
 
+class _FakeNotifier:
+    """Records every fire() call so routing can be asserted."""
+
+    def __init__(self):
+        self.sent = []
+
+    def fire(self, text, parse_mode="HTML", account_mode="demo"):
+        self.sent.append({"text": text, "mode": account_mode})
+
+
+def test_trade_notifications_are_off_by_default(monkeypatch):
+    for key in ("TREND_NOTIFY_ENABLE", "TREND_NOTIFY_PAPER", "TREND_NOTIFY_LIVE"):
+        monkeypatch.delenv(key, raising=False)
+    cfg = TrendPortfolioConfig.from_env()
+    assert cfg.notify_enabled is False
+    assert cfg.notify_paper is True
+    assert cfg.notify_live is True
+
+
+def test_trade_notifications_opt_in_from_env(monkeypatch):
+    monkeypatch.setenv("TREND_NOTIFY_ENABLE", "1")
+    monkeypatch.setenv("TREND_NOTIFY_PAPER", "0")
+    monkeypatch.setenv("TREND_NOTIFY_LIVE", "1")
+    cfg = TrendPortfolioConfig.from_env()
+    assert cfg.notify_enabled is True
+    assert cfg.notify_paper is False
+    assert cfg.notify_live is True
+
+
+def test_notifications_skip_the_initial_replay_and_route_owner_only():
+    """A restart must never replay years of alerts; every alert is private."""
+    from app.bots.trend_portfolio.runner import TrendPaperRunner
+
+    cfg = _cfg(
+        notify_enabled=True,
+        notify_paper=True,
+        notify_live=True,
+        mirror_mode="live",
+        mirror_equity=100.0,
+        mirror_max_notional=10.0,
+        mirror_coins=("AAA",),
+        mirror_daily_order_cap=5,
+        mirror_max_total_notional=20.0,
+        state_name="test_trend_notify",
+    )
+    runner = TrendPaperRunner(cfg)
+    fake = _FakeNotifier()
+    runner.set_notifier(fake)
+    open_ev = {
+        "kind": "open", "coin": "AAA", "side": 1, "ts": TS0,
+        "price": 100.0, "stop": 90.0, "notional": 50.0,
+    }
+    # live_before=0 → first historical replay: silent.
+    asyncio.run(runner._notify_cycle([open_ev], 0, []))
+    assert fake.sent == []
+
+    # A fresh PAPER event + the LIVE fill it produced → two private messages.
+    asyncio.run(runner._notify_cycle(
+        [open_ev], TS0 - DAY,
+        [{
+            "kind": "open", "coin": "AAA", "inst_id": "AAA-USDT-SWAP",
+            "side": "buy", "sz": 1.0, "price": 100.0, "stop": 90.0,
+            "notional": 50.0, "ts": TS0,
+        }],
+    ))
+    assert len(fake.sent) == 2
+    assert all(m["mode"] == "live" for m in fake.sent)  # never the channel
+    assert "PAPER" in fake.sent[0]["text"]
+    assert "LIVE" in fake.sent[1]["text"]
+
+
+def test_notifications_can_be_limited_to_paper_or_live():
+    from app.bots.trend_portfolio.runner import TrendPaperRunner
+
+    cfg = _cfg(notify_enabled=True, notify_paper=False, notify_live=True,
+               state_name="test_trend_notify_live_only")
+    runner = TrendPaperRunner(cfg)
+    fake = _FakeNotifier()
+    runner.set_notifier(fake)
+    ev = {"kind": "close", "coin": "AAA", "side": 1, "ts": TS0,
+          "price": 110.0, "pnl": 10.0, "reason": "stop"}
+    # paper muted; the mirror is a planner here, so no LIVE message either
+    asyncio.run(runner._notify_cycle([ev], TS0 - DAY, []))
+    assert fake.sent == []
+
+    cfg = _cfg(notify_enabled=True, notify_paper=True, notify_live=False,
+               state_name="test_trend_notify_paper_only")
+    runner = TrendPaperRunner(cfg)
+    fake = _FakeNotifier()
+    runner.set_notifier(fake)
+    asyncio.run(runner._notify_cycle([ev], TS0 - DAY, []))
+    assert len(fake.sent) == 1
+    assert "PAPER" in fake.sent[0]["text"]
+
+
 def test_runner_db_failure_falls_back_to_the_file(monkeypatch):
     import asyncio
 

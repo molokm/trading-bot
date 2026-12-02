@@ -1609,6 +1609,9 @@ async def startup():
             # Live mirror (only used when TREND_MIRROR_MODE=live): the same
             # LIVE client the AI mirror connects, never a demo one.
             _trend_runner.set_client_provider(_trend_live_client)
+            # Trade alerts are opt-in (TREND_NOTIFY_ENABLE, default OFF) and
+            # go to the owner chat only — never the public channel.
+            _trend_runner.set_notifier(telegram)
         if _trend_runner is not None and _trend_runner.cfg.enabled:
             if _trend_runner.start():
                 print('[startup] trend portfolio paper runner started', flush=True)

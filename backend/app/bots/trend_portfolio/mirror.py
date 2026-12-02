@@ -191,6 +191,10 @@ class ShadowMirror:
         self._specs_ts = 0.0
         self._universe: set = set()
         self.last_error = ""
+        # Optional async callback(kind, order, pos) for closes the mirror
+        # discovers on its own (maintain).  The base planner never calls it;
+        # only LiveMirror reports real exchange activity through it.
+        self.on_exec = None
 
     # ── persistence ──────────────────────────────────────────────────────
     def to_state(self) -> dict:
@@ -302,6 +306,16 @@ class ShadowMirror:
         if len(self.skipped) > MAX_SKIPPED_KEPT:
             self.skipped = self.skipped[-MAX_SKIPPED_KEPT:]
         return planned
+
+    async def _exec_notify(self, kind: str, order: dict, pos: dict) -> None:
+        """Report a real execution to an attached callback; never raises."""
+        cb = self.on_exec
+        if cb is None:
+            return
+        try:
+            await cb(kind, order, pos)
+        except Exception as exc:  # notifications must not break the mirror
+            log.warning("trend mirror notify failed: %s", exc)
 
     async def maintain(self, book) -> None:
         """Per-cycle housekeeping (stop updates, reconciliation). No-op here."""
@@ -611,22 +625,33 @@ class LiveMirror(ShadowMirror):
             live_pos = getattr(sleeve, "position", None) if sleeve else None
             if live_pos is None:
                 # The book no longer holds it: close whatever is on the exchange.
+                now_ms = int(time.time() * 1000)
                 order = {
                     "kind": "close", "coin": coin, "inst_id": inst,
                     "side": "sell", "sz": float(pos.get("sz") or 0),
-                    "price": 0.0, "notional": float(pos.get("notional") or 0),
-                    "reason": "book_flat", "ts": int(time.time() * 1000),
-                    "cl_ord_id": _cl_ord_id("close", coin, int(time.time() * 1000)),
+                    "price": 0.0, "entry": float(pos.get("entry") or 0),
+                    "notional": float(pos.get("notional") or 0),
+                    "reason": "book_flat", "ts": now_ms,
+                    "cl_ord_id": _cl_ord_id("close", coin, now_ms),
                 }
                 ok, _ = await self._commit_close(order, pos)
                 if ok:
                     self.positions.pop(coin, None)
+                    await self._exec_notify("close", order, pos)
                 continue
             if await self._is_flat(lc, inst):
                 # Stopped out on the exchange: drop the ledger, cancel the algo.
                 await self._cancel_stop(lc, inst, str(pos.get("algo_id") or ""))
                 await self._release(coin)
                 self.positions.pop(coin, None)
+                order = {
+                    "kind": "close", "coin": coin, "inst_id": inst,
+                    "side": "sell", "sz": float(pos.get("sz") or 0),
+                    "price": 0.0, "entry": float(pos.get("entry") or 0),
+                    "notional": float(pos.get("notional") or 0),
+                    "reason": "exchange_stop", "ts": int(time.time() * 1000),
+                }
+                await self._exec_notify("close", order, pos)
                 continue
             new_stop = float(getattr(live_pos, "stop", 0) or 0)
             old_stop = float(pos.get("stop") or 0)
