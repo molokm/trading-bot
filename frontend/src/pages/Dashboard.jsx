@@ -54,6 +54,14 @@ function priceStr(v) {
   return `$${n.toLocaleString(undefined, { maximumFractionDigits: n >= 1 ? 4 : 6 })}`
 }
 
+function dayStr(ts) {
+  const n = Number(ts)
+  if (!Number.isFinite(n) || n <= 0) return null
+  return new Date(n).toLocaleDateString('ru-RU', {
+    day: '2-digit', month: '2-digit', year: '2-digit',
+  })
+}
+
 function SectionHead({ label, count, right }) {
   return (
     <div className="flex items-center gap-2 px-4 pt-3 pb-1.5">
@@ -650,6 +658,29 @@ export default function Dashboard({ health, connected, isGuest, isAdmin }) {
   const trendWr = trendStatus?.win_rate_pct
   const trendRisk = trendStatus?.risk_per_trade_pct
   const trendGate = trendStatus?.regime_symbol ? `${trendStatus.regime_symbol} ${trendStatus.regime_ma}d` : '—'
+  const regimeOn = trendStatus?.regime_ok
+  const regimeClose = trendStatus?.regime_close
+  const regimeMaValue = trendStatus?.regime_ma_value
+  const lastBarTs = Number(trendStatus?.last_bar_ts || 0)
+  const lastTradeTs = Number(trendStatus?.last_trade_ts || 0)
+  // Why the book (and therefore the LIVE mirror) is quiet right now.
+  const idleNote = trendStatus?.regime_symbol ? (
+    <div className="space-y-0.5">
+      {regimeOn === false ? (
+        <div className="text-amber-400">
+          Гейт выключен: {trendStatus.regime_symbol} {priceStr(regimeClose)} ниже MA{trendStatus.regime_ma} {priceStr(regimeMaValue)} — новые входы запрещены.
+        </div>
+      ) : regimeOn === true ? (
+        <div className="text-[var(--profit)]">
+          Гейт включён: {trendStatus.regime_symbol} {priceStr(regimeClose)} выше MA{trendStatus.regime_ma} {priceStr(regimeMaValue)}.
+        </div>
+      ) : null}
+      <div className="mono">
+        {lastBarTs ? `последний бар ${dayStr(lastBarTs)}` : 'бар ещё не получен'}
+        {lastTradeTs ? ` · последняя сделка ${dayStr(lastTradeTs)}` : ' · сделок ещё не было'}
+      </div>
+    </div>
+  ) : null
   const trendSource = trendStatus?.source === 'binance' ? 'Binance' : 'OKX'
   const trendSince = trendStatus?.live_since ? new Date(Number(trendStatus.live_since)).toLocaleDateString() : null
   const trendSinceMs = Number(trendStatus?.live_since || 0)
@@ -861,8 +892,9 @@ export default function Dashboard({ health, connected, isGuest, isAdmin }) {
 
           <SectionHead label={t('dash.open_positions')} count={paperPositions.length} />
           {paperPositions.length === 0 ? (
-            <div className="px-4 py-3 text-2xs text-[var(--txt-muted)]">
-              {loading ? 'Загрузка…' : 'Нет открытых позиций. Вход — на закрытии дневного бара (00:00 UTC).'}
+            <div className="px-4 py-3 text-2xs text-[var(--txt-muted)] space-y-1">
+              <div>{loading ? 'Загрузка…' : 'Нет открытых позиций. Вход — на закрытии дневного бара (00:00 UTC).'}</div>
+              {!loading && idleNote}
             </div>
           ) : paperPositions.map((p, i) => <PosRow key={`${p.instId}_${i}`} p={p} />)}
 
@@ -963,7 +995,10 @@ export default function Dashboard({ health, connected, isGuest, isAdmin }) {
 
           <SectionHead label={t('dash.open_positions')} count={mirrorPositions.length} />
           {mirrorPositions.length === 0 ? (
-            <div className="px-4 py-3 text-2xs text-[var(--txt-muted)]">Зеркало не держит позиций. Оно повторяет входы книги после их появления.</div>
+            <div className="px-4 py-3 text-2xs text-[var(--txt-muted)] space-y-1">
+              <div>Зеркало не держит позиций. Оно повторяет входы книги после их появления.</div>
+              {!loading && idleNote}
+            </div>
           ) : mirrorPositions.map((p, i) => <PosRow key={`${p.instId}_${i}`} p={p} />)}
 
           <SectionHead label={t('dash.trades')} count={mirrorHistory.length} />

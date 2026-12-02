@@ -691,6 +691,25 @@ def test_runner_persists_state_to_db(monkeypatch):
     assert restored.restored_from == "postgres"
 
 
+def test_runner_status_exposes_the_regime_state_and_last_event(monkeypatch):
+    """The UI must be able to say why a quiet book is quiet."""
+    import asyncio
+
+    import app.bots.trend_portfolio.runner as runner_mod
+
+    cfg = _gate_cfg(state_name="test_trend_status_reason")
+    _patch_fetch(monkeypatch, runner_mod)
+    runner = runner_mod.TrendPaperRunner(cfg, db=_FakeDB())
+    status = asyncio.run(runner.cycle())
+    assert status["regime_symbol"] == "BTC"
+    assert status["regime_ok"] is True
+    assert status["regime_close"] > 0
+    assert status["regime_ma_value"] > 0
+    assert status["last_event_ts"] > 0
+    assert status["last_event_kind"] in ("open", "close")
+    assert status["last_trade_ts"] > 0
+
+
 def test_runner_db_failure_falls_back_to_the_file(monkeypatch):
     import asyncio
 

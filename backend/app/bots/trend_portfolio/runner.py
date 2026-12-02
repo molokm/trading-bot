@@ -454,6 +454,21 @@ class TrendPaperRunner:
                 pos["mark"] = round(mark, 8)
                 pos["unrealized_pct"] = round((mark / entry - 1) * 100, 2)
                 pos["unrealized"] = round(notional * (mark / entry - 1), 4)
+        # Current regime state, so the UI can explain a quiet book without
+        # guessing: no entries while the market gate is off is by design.
+        regime_ok = None
+        regime_close = None
+        regime_ma_value = None
+        if self.cfg.regime_symbol:
+            s = self.book.sleeves.get(self.cfg.regime_symbol)
+            if s is not None and len(s.closes) >= self.cfg.regime_ma:
+                regime_close = float(s.closes[-1])
+                regime_ma_value = (
+                    sum(s.closes[-self.cfg.regime_ma:]) / self.cfg.regime_ma
+                )
+                regime_ok = regime_close > regime_ma_value
+        last_event = self.book.events[-1] if self.book.events else {}
+        last_trade = self.book.closed_trades[-1] if self.book.closed_trades else {}
         return {
             "enabled": self.cfg.enabled,
             "paper_only": self.cfg.paper_only,
@@ -485,6 +500,15 @@ class TrendPaperRunner:
             ) if self.live_start_equity else 0.0,
             "regime_symbol": self.cfg.regime_symbol,
             "regime_ma": self.cfg.regime_ma,
+            "regime_ok": regime_ok,
+            "regime_close": round(regime_close, 8) if regime_close is not None else None,
+            "regime_ma_value": (
+                round(regime_ma_value, 8) if regime_ma_value is not None else None
+            ),
+            "last_trade_ts": int(last_trade.get("exit_ts") or 0),
+            "last_event_ts": int(last_event.get("ts") or 0),
+            "last_event_kind": str(last_event.get("kind") or ""),
+            "last_event_coin": str(last_event.get("coin") or ""),
             "universe_size": len(self.cfg.universe),
             "mirror": mirror_st,
             **st,
